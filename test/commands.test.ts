@@ -91,6 +91,21 @@ describe("T7 input 预检通知（默认 regex 集快扫，非阻塞）", () => 
 			h.dispose();
 		}
 	});
+
+	test("提交含自定义配置密钥的 prompt → input 预检跟随当前生效配置（而非硬编码默认集）", () => {
+		const { commands } = makeCommands(
+			JSON.stringify({
+				detectors: [
+					{ name: "corp-api-key", pattern: "corp-[A-Za-z0-9]{20,}", redactTemplate: "corp-{hash}" },
+				],
+			}),
+		);
+		const { inputHandler } = registerExtension(commands);
+		const { ctx, notifications } = recordingContext();
+		inputHandler!({ type: "input", text: "key is corp-1234567890abcdefghij" }, ctx);
+		expect(notifications).toHaveLength(1);
+		expect(notifications[0].message).toContain("corp-api-key");
+	});
 });
 
 /** 直调命令 handler 并取全部 notify 文本。 */
@@ -333,6 +348,29 @@ describe("T7 /keep-secret test 合成样本自测", () => {
 			expect(text).toMatch(/✓ 4\/4 passed/);
 			expect(text).toContain("fail_closed is active");
 			expect(text).toContain("judge.onMissing=\"regex_only\"");
+		});
+
+		test("新会话首次运行 /keep-secret test（惰性解析发现模型缺失）：首次即按 fail_closed 判 4/4 通过", async () => {
+			const made = makeCommands();
+			const pipeline = createMaskingPipeline({
+				judge: {
+					config: { provider: "missing-provider", modelId: "missing-model" },
+					resolveModel: () => undefined,
+				},
+			});
+			expect(pipeline.judgeInfo()!.modelMissing).toBe(false);
+			const commands = createKeepSecretCommandsExtension({
+				loader: made.loader,
+				pipeline,
+				compaction: made.compaction,
+			});
+			const { commandHandler } = registerExtension(commands);
+			const { ctx, notifications } = recordingContext();
+			await commandHandler!("test", ctx);
+			const report = notifications.at(-1)!;
+			expect(report.type).toBe("info");
+			expect(report.message).toMatch(/✓ 4\/4 passed/);
+			expect(report.message).toContain("fail_closed is active");
 		});
 
 		test("judge 启用但降级（模型不可用）：假密码未被掩码，如实报未通过（warning，降级可见）", async () => {

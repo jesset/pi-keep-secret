@@ -24,6 +24,7 @@
  * drops its reverse entry too, so a post-eviction re-issue deterministically
  * follows the current template suggestion (no stale-form resurrection).
  */
+import { randomBytes } from "node:crypto";
 import { makePlaceholder, redactText, type Span } from "../engine/index.ts";
 
 /** Default capacity cap (aligned with the reference implementation 5000 LRU). */
@@ -40,6 +41,11 @@ export interface PlaceholderRegistryOptions {
 	limit?: number;
 	/** Placeholder hash length, default 12. */
 	hashLength?: number;
+	/**
+	 * 会话级 HMAC 密钥：缺省（undefined）自动生成每会话独立的 256-bit 随机密钥，
+	 * 防低熵密钥离线字典爆破与跨会话指纹关联；传 `null` 显式回退无密钥 SHA-256。
+	 */
+	hmacKey?: Uint8Array | string | null;
 }
 
 export interface PlaceholderRegistry {
@@ -52,6 +58,8 @@ export interface PlaceholderRegistry {
 	get(placeholder: string): string | undefined;
 	/** Full placeholder→secret copy (restoration tokens; mutating the copy does not affect the registry). */
 	snapshot(): Map<string, string>;
+	/** Confirmed-only placeholder→secret copy (excludes ephemeral fail_closed churn; used for last-mile payload scrubbing). */
+	confirmedSnapshot(): Map<string, string>;
 	/** Per-placeholder minimum truncated-prefix overlap length (guards against static-prefix false restoration). */
 	minPrefixLengths(): Map<string, number>;
 	/** Current entry count. */
@@ -90,6 +98,8 @@ export function createPlaceholderRegistry(
 ): PlaceholderRegistry {
 	const limit = options.limit ?? DEFAULT_LIMIT;
 	const hashLength = options.hashLength ?? DEFAULT_HASH_LENGTH;
+	const hmacKey: Uint8Array | string | undefined =
+		options.hmacKey === null ? undefined : (options.hmacKey ?? randomBytes(32));
 	/** Confirmed secrets: placeholder → secret (LRU isolated from fail_closed churn). */
 	const confirmed = new Map<string, string>();
 	/** Ephemeral fail_closed candidates: placeholder → secret (independent LRU pool). */
@@ -146,7 +156,7 @@ export function createPlaceholderRegistry(
 				evict(pool);
 				return pinned.placeholder;
 			}
-			let placeholder = makePlaceholder(secret, template, hashLength);
+			let placeholder = makePlaceholder(secret, template, hashLength, hmacKey);
 			while (lookup(placeholder) !== undefined && lookup(placeholder) !== secret) {
 				placeholder += "x";
 			}
@@ -166,6 +176,9 @@ export function createPlaceholderRegistry(
 		},
 		snapshot() {
 			return new Map([...ephemeral, ...confirmed]);
+		},
+		confirmedSnapshot() {
+			return new Map(confirmed);
 		},
 		minPrefixLengths() {
 			return new Map(prefixMins);

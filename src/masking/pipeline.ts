@@ -51,6 +51,8 @@ export interface MaskingPipelineOptions {
 	registryLimit?: number;
 	/** 伪值哈希段长度，默认 12。 */
 	hashLength?: number;
+	/** 会话级 HMAC 密钥；缺省每会话随机生成，传 null 显式使用无密钥 SHA-256。 */
+	hmacKey?: Uint8Array | string | null;
 	/** 复用既有 clean cache（缺省随管线新建：LRU 20000 + TTL 24h；验收检测计数断言注入观察用）。 */
 	cleanCache?: CleanCache;
 	/** clean cache 容量上限，默认 20000。 */
@@ -106,6 +108,9 @@ export interface MaskingPipelineBase {
 	cacheStats(): CleanCacheStats;
 	/** judge 层只读快照（未接线为 undefined；状态面与自测消费）。 */
 	judgeInfo(): JudgeLayerInfo | undefined;
+	/** 末道同步残余清扫（before_provider_request 纵深防御用）：regex 补扫 + 已确认密钥明文替换，
+	 *  覆盖 before_agent_start forced systemPrompt 或后置扩展注入的残余明文。 */
+	scrubResidual(text: string): string;
 }
 
 /** 未配置 judge 的会话级掩码管线：同步 maskText 为出站入口（regex 快路径）。 */
@@ -138,7 +143,11 @@ export function createMaskingPipeline(
 	let templates = new Map(detectors.map((detector) => [detector.name, detector.template]));
 	const registry =
 		options.registry ??
-		createPlaceholderRegistry({ limit: options.registryLimit, hashLength: options.hashLength });
+		createPlaceholderRegistry({
+			limit: options.registryLimit,
+			hashLength: options.hashLength,
+			hmacKey: options.hmacKey,
+		});
 	const cleanCache =
 		options.cleanCache ??
 		createCleanCache({ limit: options.cleanCacheLimit, ttlMs: options.cleanCacheTtlMs });
@@ -168,6 +177,30 @@ export function createMaskingPipeline(
 		return redactSpansWithRegistry(text, detected, registry, templates);
 	};
 
+	const escapeRegex = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+	/** 同步残余清扫：先跑 regex 阶段，再用注册表中已确认密钥做单遍最长优先替换。 */
+	const scrubResidual = (text: string): string => {
+		let out = regexStage(text).text;
+		const confirmed = registry.confirmedSnapshot();
+		if (confirmed.size === 0) {
+			return out;
+		}
+		const secretToPh = new Map<string, string>();
+		for (const [ph, secret] of confirmed) {
+			if (secret.length >= 4 && out.includes(secret)) {
+				secretToPh.set(secret, ph);
+			}
+		}
+		if (secretToPh.size === 0) {
+			return out;
+		}
+		const sorted = [...secretToPh.keys()].sort((a, b) => b.length - a.length);
+		const re = new RegExp(sorted.map(escapeRegex).join("|"), "g");
+		out = out.replace(re, (hit) => secretToPh.get(hit) ?? hit);
+		return out;
+	};
+
 	const base: MaskingPipelineBase = {
 		unmaskText: (text) =>
 			unmaskText(text, registry.snapshot(), { minPrefixLengths: registry.minPrefixLengths() }),
@@ -178,9 +211,12 @@ export function createMaskingPipeline(
 			if (JSON.stringify(specs) === JSON.stringify(detectorSpecs)) {
 				return;
 			}
+			// 原子更新：先编译成功再切换内部状态，避免直调传非法正则时污染 detectorSpecs
+			const compiled = specs.map(compileRegexDetector);
+			const nextTemplates = new Map(compiled.map((detector) => [detector.name, detector.template]));
 			detectorSpecs = specs;
-			detectors = specs.map(compileRegexDetector);
-			templates = new Map(detectors.map((detector) => [detector.name, detector.template]));
+			detectors = compiled;
+			templates = nextTemplates;
 			cleanCache.clear();
 			detectorHits.clear();
 		},
@@ -200,6 +236,7 @@ export function createMaskingPipeline(
 						wire: judgeLayer.wire,
 					};
 		},
+		scrubResidual,
 	};
 
 	if (judgeLayer === undefined) {
@@ -216,18 +253,34 @@ export function createMaskingPipeline(
 		return { ...base, maskText };
 	}
 
-	/** 有 judge：异步完整出站入口（唯一出站通道）——一次查、judge 先行、
+	/** 在途去重表：单次请求内多个并发消息包含相同未缓存文本叶时复用同一 Promise，
+	 *  避免重复发起相同 Judge 调用。 */
+	const inFlight = new Map<string, Promise<string>>();
+
+	/** 有 judge：异步完整出站入口（唯一出站通道）——一次查、在途去重、judge 先行、
 	 *  regex 兜底、一次写（Clean Verdict 协议：两层都判干净才记干净）。 */
 	const mask = async (text: string, ctx: ExtensionContext): Promise<string> => {
 		if (cleanCache.isClean(text)) {
 			return text; // 已判定干净（两层都过）：跳过全部检测
 		}
-		const outcome = await judgeLayer.mask(text, ctx);
-		const { text: masked, applied } = regexStage(outcome.text);
-		// masked/unverified 记墓碑（永不缓存干净，每轮重判——unverified 防
-		// judge 恢复后被缓存短路漏判）；clean 且 regex 零命中才写干净结论
-		cleanCache.remember(text, { hasSecret: applied > 0 || outcome.verdict !== "clean" });
-		return masked;
+		const existing = inFlight.get(text);
+		if (existing !== undefined) {
+			return existing;
+		}
+		const run = (async () => {
+			const outcome = await judgeLayer.mask(text, ctx);
+			const { text: masked, applied } = regexStage(outcome.text);
+			// masked/unverified 记墓碑（永不缓存干净，每轮重判——unverified 防
+			// judge 恢复后被缓存短路漏判）；clean 且 regex 零命中才写干净结论
+			cleanCache.remember(text, { hasSecret: applied > 0 || outcome.verdict !== "clean" });
+			return masked;
+		})();
+		inFlight.set(text, run);
+		try {
+			return await run;
+		} finally {
+			inFlight.delete(text);
+		}
 	};
 	return { ...base, mask };
 }

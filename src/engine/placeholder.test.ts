@@ -33,4 +33,17 @@ describe("makePlaceholder", () => {
 	test("模板无 {hash} 占位符则原样返回", () => {
 		expect(makePlaceholder(SECRET, "tok-static")).toBe("tok-static");
 	});
+
+	test("提供 hmacKey 时使用 HMAC-SHA256：同密钥同输入确定性，不同密钥产出不同伪值且不等同无密钥哈希", () => {
+		const k1 = Buffer.from("session-key-alpha-32bytes-padding");
+		const k2 = Buffer.from("session-key-bravo-32bytes-padding");
+		const unkeyed = makePlaceholder(SECRET, "sk-{hash}", 12);
+		const p1a = makePlaceholder(SECRET, "sk-{hash}", 12, k1);
+		const p1b = makePlaceholder(SECRET, "sk-{hash}", 12, k1);
+		const p2 = makePlaceholder(SECRET, "sk-{hash}", 12, k2);
+		expect(p1a).toBe(p1b);
+		expect(p1a).not.toBe(unkeyed);
+		expect(p1a).not.toBe(p2);
+		expect(p1a).toMatch(/^sk-[A-Z2-7]{12}$/);
+	});
 });

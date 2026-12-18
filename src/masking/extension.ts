@@ -24,7 +24,7 @@ import {
 	type MaskingPipelineOptions,
 } from "./pipeline.ts";
 import { redactSpansWithRegistry } from "./registry.ts";
-import { maskMessageTree, maskMessageTreeAsync } from "./walk.ts";
+import { maskMessageTree, maskMessageTreeAsync, maskToolCallArgumentKeys } from "./walk.ts";
 
 const EMERGENCY_DETECTOR = "keep-secret-emergency";
 const emergencyDetectors = DEFAULT_DETECTOR_SPECS.map(compileRegexDetector);
@@ -69,6 +69,93 @@ function applyEmergencyFailClosed(
 	return { messages };
 }
 
+/** before_provider_request 末道清扫中永不触碰的结构/二进制/签名/工具 schema 键。 */
+const PAYLOAD_EXEMPT_KEYS = new Set([
+	"tools",
+	"functions",
+	"signature",
+	"thinkingSignature",
+	"textSignature",
+	"thoughtSignature",
+	"data",
+	"image_url",
+	"inlineData",
+	"source",
+	"model",
+	"id",
+	"tool_use_id",
+	"call_id",
+	"type",
+	"role",
+	"mimeType",
+	"media_type",
+	"name",
+	"betas",
+	"cache_control",
+	"output_config",
+	"fallbacks",
+]);
+
+/** 递归清扫供应商序列化载荷中的非豁免文本叶，仅在确实改写时返回新对象（零改动返回 undefined）。 */
+function scrubProviderPayload(
+	payload: unknown,
+	scrub: (text: string) => string,
+): unknown | undefined {
+	let changed = false;
+	const visited = new WeakSet<object>();
+
+	const walk = (node: unknown): unknown => {
+		if (typeof node === "string") {
+			if (node.startsWith("data:")) {
+				return node;
+			}
+			const next = scrub(node);
+			if (next !== node) {
+				changed = true;
+			}
+			return next;
+		}
+		if (node === null || typeof node !== "object") {
+			return node;
+		}
+		if (visited.has(node)) {
+			return node;
+		}
+		visited.add(node);
+		if (Array.isArray(node)) {
+			let arrChanged = false;
+			const nextArr = node.map((item) => {
+				const mapped = walk(item);
+				if (mapped !== item) arrChanged = true;
+				return mapped;
+			});
+			return arrChanged ? nextArr : node;
+		}
+		const record = node as Record<string, unknown>;
+		let objChanged = false;
+		const nextObj: Record<string, unknown> = {};
+		for (const key of Object.keys(record)) {
+			const val = record[key];
+			if (PAYLOAD_EXEMPT_KEYS.has(key)) {
+				nextObj[key] = val;
+				continue;
+			}
+			// Anthropic 顶层 thinking 参数为配置对象，仅在值为字符串（thinking 内容块）时扫描
+			if (key === "thinking" && typeof val !== "string") {
+				nextObj[key] = val;
+				continue;
+			}
+			const mapped = walk(val);
+			if (mapped !== val) objChanged = true;
+			nextObj[key] = mapped;
+		}
+		return objChanged ? nextObj : node;
+	};
+
+	const result = walk(payload);
+	return changed ? result : undefined;
+}
+
 export interface EgressMaskingOptions extends MaskingPipelineOptions {
 	/** 复用既有管线（与掩码压缩等扩展共享注册表）；提供时优先于 detectors/judge/registry/cleanCache。 */
 	pipeline?: AnyMaskingPipeline;
@@ -84,15 +171,28 @@ export function createEgressMaskingExtension(options: EgressMaskingOptions = {})
 			if ("mask" in pipeline) {
 				// judge 接线：异步完整掩码（入口一次查 clean → judge → regex → 一次写）
 				return maskMessageTreeAsync(event.messages, (text) => pipeline.mask(text, ctx))
-					.then(() => ({ messages: event.messages }))
+					.then(() => {
+						maskToolCallArgumentKeys(event.messages, pipeline.scrubResidual);
+						return { messages: event.messages };
+					})
 					.catch((error) => applyEmergencyFailClosed(pipeline, event.messages, ctx, error));
 			}
 			// regex 快路径：同步掩码（clean cache 短路 → 检测 → 写入结论）
 			try {
 				maskMessageTree(event.messages, pipeline.maskText);
+				maskToolCallArgumentKeys(event.messages, pipeline.scrubResidual);
 				return { messages: event.messages };
 			} catch (error) {
 				return applyEmergencyFailClosed(pipeline, event.messages, ctx, error);
+			}
+		});
+
+		// 末道纵深防线：覆盖 forced systemPrompt 及后置 context_with_system 扩展注入的残余明文
+		pi.on("before_provider_request", (event) => {
+			try {
+				return scrubProviderPayload(event.payload, pipeline.scrubResidual);
+			} catch {
+				return undefined;
 			}
 		});
 	};

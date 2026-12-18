@@ -195,6 +195,65 @@ export function maskMessageTree(messages: AgentMessage[], maskText: TextMasker):
 }
 
 /**
+ * 原位改写 JSON 对象中含敏感信息的键名（toolCall.arguments 用；WeakSet 防环）。
+ * 仅在 `maskKey(key) !== key` 时重建该对象的自有键集合以保持原有键序，普通键零开销。
+ */
+function maskObjectKeysInPlace(
+	value: unknown,
+	maskKey: TextMasker,
+	visited = new WeakSet<object>(),
+): void {
+	if (value === null || typeof value !== "object") {
+		return;
+	}
+	if (visited.has(value)) {
+		return;
+	}
+	visited.add(value);
+	if (Array.isArray(value)) {
+		for (const item of value) {
+			maskObjectKeysInPlace(item, maskKey, visited);
+		}
+		return;
+	}
+	const record = value as Record<string, unknown>;
+	const keys = Object.keys(record);
+	let anyRenamed = false;
+	const entries: Array<[string, unknown]> = [];
+	for (const key of keys) {
+		const item = record[key];
+		maskObjectKeysInPlace(item, maskKey, visited);
+		const nextKey = maskKey(key);
+		if (nextKey !== key) {
+			anyRenamed = true;
+		}
+		entries.push([nextKey, item]);
+	}
+	if (anyRenamed) {
+		for (const key of keys) {
+			delete record[key];
+		}
+		for (const [nextKey, item] of entries) {
+			record[nextKey] = item;
+		}
+	}
+}
+
+/** 对消息树中 assistant toolCall.arguments 的对象键执行原位掩码（防对象键承载密钥泄漏）。 */
+export function maskToolCallArgumentKeys(messages: AgentMessage[], maskKey: TextMasker): void {
+	for (const message of messages) {
+		if (message.role !== "assistant" || !Array.isArray(message.content)) {
+			continue;
+		}
+		for (const block of message.content) {
+			if (block.type === "toolCall") {
+				maskObjectKeysInPlace(block.arguments, maskKey);
+			}
+		}
+	}
+}
+
+/**
  * maskMessageTree 的异步执行器（judge 等 LLM 判定检测器的出站遍历）：
  * 按消息并发（消息级并发，对齐参考实现：LLM 调用另有会话级信号量限流）、
  * 消息内叶按枚举序串行。覆盖范围与同步执行器由同一 collectTextLeaves

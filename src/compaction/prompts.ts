@@ -141,6 +141,34 @@ export function buildCompactionPrompt(input: {
 	return promptText + basePrompt;
 }
 
+/** 拆分回合前缀摘要指令（对齐 pi 1.4.0 compaction.js TURN_PREFIX_SUMMARIZATION_PROMPT）。 */
+const TURN_PREFIX_SUMMARIZATION_PROMPT = `The messages above are earlier context from an ongoing conversation. Later messages are stored separately and do not need to be reconstructed.
+
+Create a concise checkpoint of the user's request and the progress shown above. This checkpoint will be placed before the later messages so the conversation can continue with the necessary context.
+
+## Original Request
+[What did the user ask for?]
+
+## Progress So Far
+- [Key decisions and work completed in these messages]
+
+## Context Needed to Continue
+- [Information from these messages needed to understand the later work]
+
+Only summarize information explicitly present above. Do not infer or recreate later messages.`;
+
+/** 组装拆分回合前缀摘要提示词（对话与指令均已掩码）。 */
+export function buildTurnPrefixPrompt(input: {
+	conversationText: string;
+	customInstructions?: string;
+}): string {
+	let promptText = `# Conversation\n${input.conversationText}\n\n# Instructions\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
+	if (input.customInstructions) {
+		promptText = `${promptText}\n\nAdditional focus: ${input.customInstructions}`;
+	}
+	return promptText;
+}
+
 /** 组装分支摘要提示词：序列化对话（已掩码）+ 指令。 */
 export function buildBranchPrompt(input: {
 	conversationText: string;

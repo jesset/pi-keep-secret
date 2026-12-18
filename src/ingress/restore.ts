@@ -48,16 +48,40 @@ export function restoreJsonStringsInPlace(
 		return changed;
 	}
 	const record = value as Record<string, unknown>;
-	for (const key of Object.keys(record)) {
+	const keys = Object.keys(record);
+	let keyRenamed = false;
+	const entries: Array<[string, unknown]> = [];
+	for (const key of keys) {
 		const item = record[key];
+		let nextItem = item;
 		if (typeof item === "string") {
 			const text = unmaskText(item, tokens, options);
 			if (text !== item) {
-				record[key] = text;
+				nextItem = text;
 				changed = true;
 			}
 		} else if (restoreJsonStringsInPlace(item, tokens, options, visited)) {
 			changed = true;
+		}
+		const nextKey = unmaskText(key, tokens, options);
+		if (nextKey !== key) {
+			keyRenamed = true;
+			changed = true;
+		}
+		entries.push([nextKey, nextItem]);
+	}
+	if (keyRenamed) {
+		for (const key of keys) {
+			delete record[key];
+		}
+		for (const [nextKey, nextItem] of entries) {
+			record[nextKey] = nextItem;
+		}
+	} else {
+		for (const [key, nextItem] of entries) {
+			if (record[key] !== nextItem) {
+				record[key] = nextItem;
+			}
 		}
 	}
 	return changed;

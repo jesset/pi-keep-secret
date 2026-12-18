@@ -187,6 +187,33 @@ describe("T5 judge 出站扩展（接缝 1）", () => {
 		}
 	});
 
+	test("并发相同未缓存文本叶在途去重：两处并发 mask 同一段文本只发起一次 judge gate 调用", async () => {
+		const fake = scriptClassify({
+			gate: () => 0.02,
+			candidate: () => 0.02,
+			stall: () => new Promise((resolve) => setTimeout(resolve, 15)),
+		});
+		const pipeline = createMaskingPipeline({
+			judge: {
+				config: { provider: MODEL_REF.provider, modelId: MODEL_REF.modelId },
+				resolveModel: () => fakeClassifierModel(),
+				classify: (_model, context) => fake.classify(context),
+			},
+		});
+		const ctx = {
+			hasUI: false,
+			ui: { notify: () => {}, setStatus: () => {} },
+		} as unknown as ExtensionContext;
+		const sameText = "identical concurrent clean text leaf";
+		const [a, b] = await Promise.all([
+			pipeline.mask(sameText, ctx),
+			pipeline.mask(sameText, ctx),
+		]);
+		expect(a).toBe(sameText);
+		expect(b).toBe(sameText);
+		expect(fake.calls).toHaveLength(1);
+	});
+
 	test("judge 故障后恢复时清除 keep-secret-judge 状态栏告警，且海量 fail_closed 不驱逐已确认密钥", async () => {
 		let healthy = false;
 		const statuses: Array<string | undefined> = [];

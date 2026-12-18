@@ -33,4 +33,10 @@ export {
 	type PlaceholderRegistryOptions,
 	type PlaceholderTier,
 } from "./registry.ts";
-export { maskMessageTree, maskMessageTreeAsync, type TextMasker, type AsyncTextMasker } from "./walk.ts";
+export {
+	maskMessageTree,
+	maskMessageTreeAsync,
+	maskToolCallArgumentKeys,
+	type TextMasker,
+	type AsyncTextMasker,
+} from "./walk.ts";

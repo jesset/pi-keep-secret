@@ -18,7 +18,6 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
-import { makePlaceholder } from "../src/engine/index.ts";
 import {
 	createMaskedCompactionExtension,
 	type MaskedCompactionStatus,
@@ -28,6 +27,7 @@ import {
 	createHarnessSession,
 	requestText,
 	type HarnessSession,
+	type ProviderRequest,
 } from "../src/harness/fake-session.ts";
 import { createKeepSecretExtension } from "../extension/index.ts";
 import { fakeClassifierModel, scriptClassify } from "./helpers.ts";
@@ -46,12 +46,12 @@ const PASSWORD = "N0Judged-K3y9wq";
 const OPENAI_KEY = "sk-live-abcdefghijklmnopqrst";
 /** Non-credential anchor (judge drop 0.04; masked only under fail_closed). */
 const ORDER = "1029384756";
-/** Deterministic judge-template placeholders (same algorithm as the shared registry). */
-const PASSWORD_PLACEHOLDER = makePlaceholder(PASSWORD, "key-{hash}", 12);
-const ORDER_PLACEHOLDER = makePlaceholder(ORDER, "key-{hash}", 12);
-const OPENAI_PLACEHOLDER = makePlaceholder(OPENAI_KEY, "sk-{hash}", 12);
 /** Padding so the second user message is large enough to hold the cut point. */
 const PAD = "context padding for cut point placement. ".repeat(24);
+
+function seenMatches(req: ProviderRequest, pattern: RegExp): string[] {
+	return [...requestText(req).matchAll(pattern)].map((m) => m[0]);
+}
 
 /** Entry ids of all message entries with the given role, in session order. */
 function messageEntryIds(h: HarnessSession, role: string): string[] {
@@ -132,11 +132,15 @@ describe("ticket #12: compaction summary input covered by the judge layer", () =
 			settings: { compaction: { keepRecentTokens: 50 } },
 		});
 		try {
+			let passwordPh = "";
 			h.provider.setScript([
-				{ text: "first ack" },
+				(req) => {
+					passwordPh = seenMatches(req, /key-[A-Z2-7]{12}/g)[0]!;
+					return { text: "first ack" };
+				},
 				{ text: "second ack" },
 				// The summary "model" can only echo the placeholder it was shown.
-				{ text: `## Critical Context\n- 部署密码 ${PASSWORD_PLACEHOLDER}` },
+				() => ({ text: `## Critical Context\n- 部署密码 ${passwordPh}` }),
 				{ text: "post-compact ack" },
 			]);
 			await h.session.prompt(`部署密码 ${PASSWORD}，密钥 ${OPENAI_KEY}`);
@@ -153,16 +157,16 @@ describe("ticket #12: compaction summary input covered by the judge layer", () =
 			// The summary request carries the judge placeholder for the password —
 			// the same form the main chain issued (first-issuer-wins, one form per secret).
 			const summaryRequest = requestText(requests[2]!);
-			expect(summaryRequest).toContain(PASSWORD_PLACEHOLDER);
+			expect(summaryRequest).toContain(passwordPh);
 			expect(summaryRequest).toContain("[User]:"); // serialized conversation in the prompt
-			expect(pipeline.registry.get(PASSWORD_PLACEHOLDER)).toBe(PASSWORD);
+			expect(pipeline.registry.get(passwordPh)).toBe(PASSWORD);
 
 			// The stored summary is restored to real values; compaction was not cancelled.
 			const compaction = compactionEntry(h);
 			expect(compaction).toBeDefined();
 			expect(compaction?.fromHook).toBe(true);
 			expect(compaction?.summary).toContain(PASSWORD);
-			expect(compaction?.summary).not.toContain(PASSWORD_PLACEHOLDER);
+			expect(compaction?.summary).not.toContain(passwordPh);
 			expect(judgeStatus.judgedTexts).toBeGreaterThan(0); // judge actually ran on the input
 			expect(compactionStatus.cancellations).toBe(0);
 		} finally {
@@ -180,13 +184,17 @@ describe("ticket #12: compaction summary input covered by the judge layer", () =
 			settings: { compaction: { keepRecentTokens: 50 } },
 		});
 		try {
+			let passwordPh = "";
 			h.provider.setScript([
-				{ text: "first ack" },
+				(req) => {
+					passwordPh = seenMatches(req, /key-[A-Z2-7]{12}/g)[0]!;
+					return { text: "first ack" };
+				},
 				{ text: "second ack" },
-				{ text: `## Critical Context\n- 部署密码 ${PASSWORD_PLACEHOLDER}` },
+				() => ({ text: `## Critical Context\n- 部署密码 ${passwordPh}` }),
 				{ text: "continue ack" },
 				{ text: "more work ack" },
-				{ text: `## Critical Context\n- 密码仍是 ${PASSWORD_PLACEHOLDER}` },
+				() => ({ text: `## Critical Context\n- 密码仍是 ${passwordPh}` }),
 			]);
 			await h.session.prompt(`部署密码 ${PASSWORD}`);
 			await h.session.prompt(PAD);
@@ -201,7 +209,7 @@ describe("ticket #12: compaction summary input covered by the judge layer", () =
 			// the newly summarized messages both reach the model masked only.
 			const secondSummary = requestText(requests[5]!);
 			expect(secondSummary).not.toContain(PASSWORD);
-			expect(secondSummary).toContain(PASSWORD_PLACEHOLDER);
+			expect(secondSummary).toContain(passwordPh);
 			expect(secondSummary).toContain("<previous-summary>");
 
 			const compactions = h.session.sessionManager
@@ -217,7 +225,7 @@ describe("ticket #12: compaction summary input covered by the judge layer", () =
 	});
 
 	test("judge classify failure: fail_closed masks unverified candidates and compaction still completes (no retry/cancel)", async () => {
-		const { judgeStatus, compactionStatus, extensionFactories } =
+		const { pipeline, judgeStatus, compactionStatus, extensionFactories } =
 			createJudgedCompactionSessionFactories({
 				gate: () => 0.98,
 				candidate: () => 0.96,
@@ -228,10 +236,16 @@ describe("ticket #12: compaction summary input covered by the judge layer", () =
 			settings: { compaction: { keepRecentTokens: 50 } },
 		});
 		try {
+			const findPh = (secret: string): string => {
+				for (const [ph, val] of pipeline.registry.snapshot()) {
+					if (val === secret) return ph;
+				}
+				throw new Error(`placeholder not issued for ${secret}`);
+			};
 			h.provider.setScript([
 				{ text: "first ack" },
 				{ text: "second ack" },
-				{ text: `## Critical Context\n- 密码 ${PASSWORD_PLACEHOLDER}，订单 ${ORDER_PLACEHOLDER}` },
+				() => ({ text: `## Critical Context\n- 密码 ${findPh(PASSWORD)}，订单 ${findPh(ORDER)}` }),
 				{ text: "post-compact ack" },
 			]);
 			await h.session.prompt(`部署密码 ${PASSWORD}，订单 ${ORDER}`);
@@ -245,8 +259,8 @@ describe("ticket #12: compaction summary input covered by the judge layer", () =
 			const summaryRequest = requestText(requests[2]!);
 			expect(summaryRequest).not.toContain(PASSWORD);
 			expect(summaryRequest).not.toContain(ORDER);
-			expect(summaryRequest).toContain(PASSWORD_PLACEHOLDER);
-			expect(summaryRequest).toContain(ORDER_PLACEHOLDER);
+			expect(summaryRequest).toContain(findPh(PASSWORD));
+			expect(summaryRequest).toContain(findPh(ORDER));
 			expect(judgeStatus.failClosed).toBeGreaterThan(0);
 			expect(compactionStatus.cancellations).toBe(0);
 
@@ -261,7 +275,7 @@ describe("ticket #12: compaction summary input covered by the judge layer", () =
 	});
 
 	test("classifier model missing + onMissing=fail_closed (default): candidates masked, compaction completes", async () => {
-		const { judgeStatus, compactionStatus, extensionFactories } =
+		const { pipeline, judgeStatus, compactionStatus, extensionFactories } =
 			createJudgedCompactionSessionFactories({
 				gate: () => 0.98,
 				candidate: () => 0.96,
@@ -272,10 +286,16 @@ describe("ticket #12: compaction summary input covered by the judge layer", () =
 			settings: { compaction: { keepRecentTokens: 50 } },
 		});
 		try {
+			const findPh = (secret: string): string => {
+				for (const [ph, val] of pipeline.registry.snapshot()) {
+					if (val === secret) return ph;
+				}
+				throw new Error(`placeholder not issued for ${secret}`);
+			};
 			h.provider.setScript([
 				{ text: "first ack" },
 				{ text: "second ack" },
-				{ text: `## Critical Context\n- 密码 ${PASSWORD_PLACEHOLDER}，订单 ${ORDER_PLACEHOLDER}` },
+				() => ({ text: `## Critical Context\n- 密码 ${findPh(PASSWORD)}，订单 ${findPh(ORDER)}` }),
 				{ text: "post-compact ack" },
 			]);
 			await h.session.prompt(`部署密码 ${PASSWORD}，订单 ${ORDER}`);
@@ -313,8 +333,12 @@ describe("ticket #12: compaction summary input covered by the judge layer", () =
 			settings: { compaction: { keepRecentTokens: 50 } },
 		});
 		try {
+			let openaiPh = "";
 			h.provider.setScript([
-				{ text: "first ack" },
+				(req) => {
+					openaiPh = seenMatches(req, /sk-[A-Z2-7]{12}/g)[0]!;
+					return { text: "first ack" };
+				},
 				{ text: "second ack" },
 				{ text: `## Critical Context\n- 部署密码 ${PASSWORD}` },
 				{ text: "post-compact ack" },
@@ -331,7 +355,7 @@ describe("ticket #12: compaction summary input covered by the judge layer", () =
 			// of onMissing=regex_only (same informed trade-off as the egress chain).
 			expect(summaryRequest).toContain(PASSWORD);
 			expect(summaryRequest).not.toContain(OPENAI_KEY);
-			expect(summaryRequest).toContain(OPENAI_PLACEHOLDER);
+			expect(summaryRequest).toContain(openaiPh);
 			expect(judgeStatus.degradedTexts).toBeGreaterThan(0);
 			expect(judgeStatus.failClosed).toBe(0);
 			expect(compactionStatus.cancellations).toBe(0);
@@ -379,10 +403,14 @@ describe("ticket #12: compaction summary input covered by the judge layer", () =
 		});
 		const h = await createHarnessSession({ extensionFactories });
 		try {
+			let passwordPh = "";
 			h.provider.setScript([
 				{ text: "first ack" },
-				{ text: "second ack" },
-				{ text: `分支里的密码 ${PASSWORD_PLACEHOLDER}` },
+				(req) => {
+					passwordPh = seenMatches(req, /key-[A-Z2-7]{12}/g)[0]!;
+					return { text: "second ack" };
+				},
+				() => ({ text: `分支里的密码 ${passwordPh}` }),
 			]);
 			await h.session.prompt("plain start");
 			await h.session.prompt(`rotate to ${PASSWORD}`);
@@ -397,10 +425,10 @@ describe("ticket #12: compaction summary input covered by the judge layer", () =
 			for (const request of requests) {
 				expect(requestText(request)).not.toContain(PASSWORD);
 			}
-			expect(requestText(requests[2]!)).toContain(PASSWORD_PLACEHOLDER);
+			expect(requestText(requests[2]!)).toContain(passwordPh);
 			expect(result.cancelled).toBe(false);
 			expect(result.summaryEntry?.summary).toContain(PASSWORD);
-			expect(result.summaryEntry?.summary).not.toContain(PASSWORD_PLACEHOLDER);
+			expect(result.summaryEntry?.summary).not.toContain(passwordPh);
 			expect(result.summaryEntry?.fromHook).toBe(true);
 		} finally {
 			h.dispose();
@@ -434,10 +462,14 @@ describe("ticket #12: formal composition wiring (extension/index.ts)", () => {
 			settings: { compaction: { keepRecentTokens: 50 } },
 		});
 		try {
+			let passwordPh = "";
 			h.provider.setScript([
-				{ text: "first ack" },
+				(req) => {
+					passwordPh = seenMatches(req, /key-[A-Z2-7]{12}/g)[0]!;
+					return { text: "first ack" };
+				},
 				{ text: "second ack" },
-				{ text: `## Critical Context\n- 部署密码 ${PASSWORD_PLACEHOLDER}` },
+				() => ({ text: `## Critical Context\n- 部署密码 ${passwordPh}` }),
 			]);
 			await h.session.prompt(`部署密码 ${PASSWORD}`);
 			await h.session.prompt(PAD);
@@ -449,7 +481,7 @@ describe("ticket #12: formal composition wiring (extension/index.ts)", () => {
 			// The composition passes the judge masker into the compaction extension:
 			// the judge-only password must not reach the summarization model.
 			expect(summaryRequest).not.toContain(PASSWORD);
-			expect(summaryRequest).toContain(PASSWORD_PLACEHOLDER);
+			expect(summaryRequest).toContain(passwordPh);
 			const compaction = compactionEntry(h);
 			expect(compaction?.fromHook).toBe(true);
 			expect(compaction?.summary).toContain(PASSWORD);
@@ -467,8 +499,12 @@ describe("ticket #12: formal composition wiring (extension/index.ts)", () => {
 			settings: { compaction: { keepRecentTokens: 50 } },
 		});
 		try {
+			let openaiPh = "";
 			h.provider.setScript([
-				{ text: "first ack" },
+				(req) => {
+					openaiPh = seenMatches(req, /sk-[A-Z2-7]{12}/g)[0]!;
+					return { text: "first ack" };
+				},
 				{ text: "second ack" },
 				{ text: `## Critical Context\n- 部署密码 ${PASSWORD}` },
 			]);
@@ -482,7 +518,7 @@ describe("ticket #12: formal composition wiring (extension/index.ts)", () => {
 			// No judge layer configured: the summary input keeps its regex-only
 			// behavior — the regex anchor is masked, the judge-only password is not.
 			expect(summaryRequest).not.toContain(OPENAI_KEY);
-			expect(summaryRequest).toContain(OPENAI_PLACEHOLDER);
+			expect(summaryRequest).toContain(openaiPh);
 			expect(summaryRequest).toContain(PASSWORD);
 			expect(compactionEntry(h)?.fromHook).toBe(true);
 		} finally {

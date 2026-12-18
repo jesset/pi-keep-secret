@@ -12,12 +12,12 @@ import { createPlaceholderRegistry } from "./registry.ts";
 const SECRET_A = "sk-abcdefghijklmnopqrstuvwx";
 
 describe("伪值注册表", () => {
-	test("同一真值重复签发同一伪值，且与引擎 makePlaceholder 一致", () => {
-		const registry = createPlaceholderRegistry();
+	test("同一真值重复签发同一伪值，且显式无密钥模式与引擎 makePlaceholder 一致", () => {
+		const registry = createPlaceholderRegistry({ hmacKey: null });
 		const first = registry.issue(SECRET_A, "sk-{hash}");
 		const second = registry.issue(SECRET_A, "sk-{hash}");
 		expect(second).toBe(first);
-		// 独立真值来源：T1 引擎的确定性伪值算法
+		// 独立真值来源：T1 引擎的无密钥确定性伪值算法
 		expect(first).toBe(makePlaceholder(SECRET_A, "sk-{hash}", 12));
 		expect(registry.get(first)).toBe(SECRET_A);
 		expect(registry.has(first)).toBe(true);
@@ -41,9 +41,9 @@ describe("伪值注册表", () => {
 	});
 
 	test("哈希碰撞后缀兜底：碰撞者得 x 后缀，且各自跨次签发稳定", () => {
-		// hashLength=1 时伪值哈希段只有 1 个 base32 字符；两个字面量的
+		// hashLength=1 且无密钥模式时伪值哈希段只有 1 个 base32 字符；两个字面量的
 		// sha256 首字符均为 "R"（由 sha256 决定，与实现无关）
-		const registry = createPlaceholderRegistry({ hashLength: 1 });
+		const registry = createPlaceholderRegistry({ hashLength: 1, hmacKey: null });
 		const a = registry.issue("sk-collide0000xy", "sk-{hash}");
 		const b = registry.issue("sk-collide0012xy", "sk-{hash}");
 		expect(a).toBe("sk-R");
@@ -93,7 +93,7 @@ describe("伪值注册表", () => {
 	});
 
 	test("eviction cleans the reverse index: post-eviction re-issue follows the current suggestion", () => {
-		const registry = createPlaceholderRegistry({ limit: 1 });
+		const registry = createPlaceholderRegistry({ limit: 1, hmacKey: null });
 		const skForm = registry.issue("sk-EVICTUNIFY03", "sk-{hash}");
 		registry.issue("ghp_EVICTUNIFY04", "ghp_{hash}"); // LRU-evicts the entry above
 		expect(registry.has(skForm)).toBe(false);
@@ -124,5 +124,18 @@ describe("伪值注册表", () => {
 		}
 		expect(registry.has(promoted)).toBe(true);
 		expect(registry.get(promoted)).toBe("MyRealPass999");
+	});
+
+	test("默认启用会话级随机 HMAC 密钥：不同注册表对同一密钥产出不同伪值且不可通过无密钥 SHA-256 逆推", () => {
+		const regA = createPlaceholderRegistry();
+		const regB = createPlaceholderRegistry();
+		const phA1 = regA.issue("123456", "key-{hash}");
+		const phA2 = regA.issue("123456", "key-{hash}");
+		const phB = regB.issue("123456", "key-{hash}");
+		const unkeyed = makePlaceholder("123456", "key-{hash}", 12);
+		expect(phA1).toBe(phA2); // 会话内确定性
+		expect(phA1).not.toBe(unkeyed);
+		expect(phB).not.toBe(unkeyed);
+		expect(phA1).not.toBe(phB); // 跨会话不可关联
 	});
 });

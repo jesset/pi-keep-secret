@@ -34,15 +34,18 @@ import {
 	type Message,
 } from "@earendil-works/pi-ai";
 
-/**
- * 一次脚本化的助手响应：文本（可带 thinking），或一次工具调用
- * （可带 thinking/伴随文本；带 toolCall 时 stopReason 为 toolUse，轮次继续），
- * 或一次错误应答（stopReason=error，如掩码摘要重试耗尽后取消的用例）。
- */
-export type ScriptedResponse =
+export type StaticScriptedResponse =
 	| { text: string; thinking?: string }
 	| { toolCall: { name: string; arguments: JsonObject }; thinking?: string; text?: string }
 	| { error: string };
+
+/**
+ * 一次脚本化的助手响应：静态响应，或按当前供应商视角请求动态构造的回调
+ * （便于回显供应商实际收到的会话级 HMAC 伪值，而不耦合内部哈希算法）。
+ */
+export type ScriptedResponse =
+	| StaticScriptedResponse
+	| ((request: ProviderRequest) => StaticScriptedResponse);
 
 /** 假供应商视角看到的一次模型请求：context 钩子之后、发给「供应商」的全部消息。 */
 export interface ProviderRequest {
@@ -102,22 +105,24 @@ function toRecordedStep(
 	requests: ProviderRequest[],
 ): FauxResponseStep {
 	return (context, _options, _state, model) => {
-		requests.push({
+		const recorded: ProviderRequest = {
 			modelId: model.id,
 			messages: structuredClone(context.messages),
-		});
+		};
+		requests.push(recorded);
+		const resolved = typeof scripted === "function" ? scripted(recorded) : scripted;
 		const blocks: FauxContentBlock[] = [];
-		if ("error" in scripted) {
-			return fauxAssistantMessage([], { stopReason: "error", errorMessage: scripted.error });
+		if ("error" in resolved) {
+			return fauxAssistantMessage([], { stopReason: "error", errorMessage: resolved.error });
 		}
-		if (scripted.thinking !== undefined) {
-			blocks.push(fauxThinking(scripted.thinking));
+		if (resolved.thinking !== undefined) {
+			blocks.push(fauxThinking(resolved.thinking));
 		}
-		if ("text" in scripted && scripted.text !== undefined) {
-			blocks.push(fauxText(scripted.text));
+		if ("text" in resolved && resolved.text !== undefined) {
+			blocks.push(fauxText(resolved.text));
 		}
-		if ("toolCall" in scripted) {
-			blocks.push(fauxToolCall(scripted.toolCall.name, scripted.toolCall.arguments));
+		if ("toolCall" in resolved) {
+			blocks.push(fauxToolCall(resolved.toolCall.name, resolved.toolCall.arguments));
 			return fauxAssistantMessage(blocks, { stopReason: "toolUse" });
 		}
 		return fauxAssistantMessage(blocks, {});
