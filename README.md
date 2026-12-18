@@ -97,7 +97,7 @@ The self-test sends synthetic samples (a fake `sk-` key, a key hidden in a URL, 
 Three moving parts, one shared registry:
 
 1. **Message traversal + detectors.** On every outbound request (`context_with_system`), the extension walks the full message tree — user text, tool results, assistant history (text, thinking, tool-call arguments), system prompt sections, shell-command output, compaction and branch summaries — and runs each text leaf through the detector chain: the judge first (when configured; it needs the original text), then the regex pipeline (which idempotently skips already-issued placeholders). Images and signature fields pass through byte-identical.
-2. **Deterministic placeholders + registry.** Each detected secret is issued a placeholder from a session-scoped registry: a hash of the secret rendered into the detector's template (`sk-<hash>`, `ghp_<hash>`, …), so the shape survives and the same secret always maps to the same placeholder. One secret keeps exactly one placeholder form for the whole session, whichever layer detected it.
+2. **Per-session deterministic placeholders + registry.** Each detected secret is issued a placeholder from a session-scoped registry using an ephemeral per-session random 256-bit key (`HMAC-SHA256`) rendered into the detector's template (`sk-<hash>`, `ghp_<hash>`, …). The shape survives, the same secret maps to the same placeholder within the session (keeping prompt caches intact), and placeholders are unlinkable across sessions. One secret keeps one placeholder form for the whole session, whichever layer detected it.
 3. **Ingress restoration.** On the way back (`message_end`, `tool_call`), placeholders are restored to real values before the transcript is persisted and before tools execute. A truncated half-placeholder (from `max_tokens` cuts) still restores.
 
 Compaction is covered too: `/compact`, threshold compaction, overflow, and branch summaries all run through the masked pipeline (one sentence version: **if it leaves for a model, it is masked**). The full analysis of what is and is not protected lives in the [threat model](docs/threat-model.md).
@@ -253,10 +253,10 @@ All command and extension output is **English and plain text**: a single-line ti
 pi-keep-secret · status
 ────────────────────────────────────────────────────────────────────────
 Config
-  detectors     7 · mode replace
+  detectors     18 · mode replace
   source        built-in defaults (no config file at ~/.pi/agent/…/config.json)
-  names         openai-key, github-pat, aws-access-key-id, google-api-key,
-                slack-bot-token, pem-private-key, jwt
+  names         openai-key, anthropic-key, github-pat, github-token,
+                aws-access-key-id, aws-temp-access-key-id, …
 Session
   placeholders  1 placeholder issued
   clean cache   34 entries · hit rate 71% (85 hits / 119 scans)
@@ -305,7 +305,7 @@ Remove the extension (`pi remove npm:pi-keep-secret`, or delete the extensions d
 Yes, and it is complementary: gateway layers inspect traffic that has already left your machine; pi-keep-secret masks at the source, before any request is built. A gateway in front sees placeholders (or nothing left to catch).
 
 **Can secrets leak at all?**
-Within scope — outbound model requests — no path ships real values, including failures (judge down ⇒ fail closed; compaction summarizer failing ⇒ compaction cancelled, never an unmasked fallback). Outside that scope, see [Threat model & limitations](#threat-model--limitations): local transcripts keep real values by design, streaming shows placeholders briefly, forced system prompts from other extensions bypass the hook, and an explicit `regex_only` degradation is the one informed gap.
+Within scope — outbound model requests — every path masks credentials, including failure paths (judge errors or missing gate answers fail closed; hook exceptions fall back to emergency local fail-closed masking; compaction summarizer failures cancel compaction instead of falling back unmasked; `before_provider_request` scrubs residual regex and confirmed secrets). Outside that scope, see [Threat model & limitations](#threat-model--limitations): local transcripts keep real values by design, streaming shows placeholders briefly, direct out-of-band `modelRegistry` calls / images / encoded credentials / tool-layer exfiltration sit outside the hook boundary, and explicit `regex_only` degradation is an informed gap.
 
 ## Security
 
