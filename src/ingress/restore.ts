@@ -17,8 +17,19 @@ import { unmaskText } from "../engine/index.ts";
 /** AgentMessage 的 assistant 成员（message_end 还原目标）。 */
 export type AssistantMessage = Extract<AgentMessage, { role: "assistant" }>;
 
-/** 深遍历 JSON 值的字符串叶并原位还原（数组/嵌套对象全下钻）；返回是否有改动。 */
-export function restoreJsonStringsInPlace(value: unknown, tokens: Map<string, string>): boolean {
+/** 深遍历 JSON 值的字符串叶并原位还原（数组/嵌套对象全下钻，WeakSet 防环）；返回是否有改动。 */
+export function restoreJsonStringsInPlace(
+	value: unknown,
+	tokens: Map<string, string>,
+	visited = new WeakSet<object>(),
+): boolean {
+	if (value === null || typeof value !== "object") {
+		return false;
+	}
+	if (visited.has(value)) {
+		return false;
+	}
+	visited.add(value);
 	let changed = false;
 	if (Array.isArray(value)) {
 		for (let i = 0; i < value.length; i++) {
@@ -29,25 +40,23 @@ export function restoreJsonStringsInPlace(value: unknown, tokens: Map<string, st
 					value[i] = text;
 					changed = true;
 				}
-			} else if (restoreJsonStringsInPlace(item, tokens)) {
+			} else if (restoreJsonStringsInPlace(item, tokens, visited)) {
 				changed = true;
 			}
 		}
 		return changed;
 	}
-	if (value && typeof value === "object") {
-		const record = value as Record<string, unknown>;
-		for (const key of Object.keys(record)) {
-			const item = record[key];
-			if (typeof item === "string") {
-				const text = unmaskText(item, tokens);
-				if (text !== item) {
-					record[key] = text;
-					changed = true;
-				}
-			} else if (restoreJsonStringsInPlace(item, tokens)) {
+	const record = value as Record<string, unknown>;
+	for (const key of Object.keys(record)) {
+		const item = record[key];
+		if (typeof item === "string") {
+			const text = unmaskText(item, tokens);
+			if (text !== item) {
+				record[key] = text;
 				changed = true;
 			}
+		} else if (restoreJsonStringsInPlace(item, tokens, visited)) {
+			changed = true;
 		}
 	}
 	return changed;

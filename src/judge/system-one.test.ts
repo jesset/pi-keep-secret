@@ -329,6 +329,103 @@ describe("SystemOneJudge 两阶段判定", () => {
 			expect(verdict.failClosed).toBe(true);
 			expect(verdict.clean).toBe(false);
 		});
+
+		test("同一文本中重复出现的密钥：正常命中与 fail_closed 均覆盖全部出现位置", async () => {
+			const DUP_PASS = "MyDupPass99x";
+			const text = `主库 ${DUP_PASS}，备库 ${DUP_PASS}，确认 ${DUP_PASS}`;
+
+			const hitFake = fakeClassify({
+				gate: () => 0.98,
+				candidate: (value) => (value === DUP_PASS ? 0.96 : 0.04),
+			});
+			const hitJudge = createSystemOneJudge({ classify: hitFake.classify });
+			const hitVerdict = await hitJudge.judgeText(text);
+
+			const maskedHitSlices = hitVerdict.spans.map((s) => text.slice(s.start, s.end));
+			expect(maskedHitSlices).toEqual([DUP_PASS, DUP_PASS, DUP_PASS]);
+			const askedValues = hitFake.calls
+				.filter((c) => c.state.candidates !== undefined)
+				.flatMap((c) => Object.values(c.state.candidates as Record<string, string>));
+			expect(askedValues.filter((v) => v === DUP_PASS)).toHaveLength(1);
+
+			const errFake = fakeClassify({
+				gate: () => 0.98,
+				error: () => "judge down",
+			});
+			const errJudge = createSystemOneJudge({ classify: errFake.classify });
+			const errVerdict = await errJudge.judgeText(text);
+			const maskedErrSlices = errVerdict.spans.map((s) => text.slice(s.start, s.end));
+			expect(maskedErrSlices.filter((s) => s === DUP_PASS)).toHaveLength(3);
+		});
+
+		test("gate stop 结果缺失应答或非法概率时走 fail_closed（绝不短路放行）", async () => {
+			const SECRET = "GateMissing99";
+			const text = `部署密码 ${SECRET} 已写入`;
+			const malformedResponses: Array<Record<string, unknown>> = [
+				{}, // answers 缺失 gate 键
+				{ gate: { type: "score", score: 0.1, confidence: 1 } }, // 非 bool 类型
+				{ gate: { type: "bool", probability: Number.NaN } }, // NaN 概率
+			];
+			for (const answers of malformedResponses) {
+				const judge = createSystemOneJudge({
+					classify: async () => ({
+						api: "typesafe-system-one",
+						provider: "fake",
+						model: "jev-fake",
+						answers: answers as never,
+						stopReason: "stop",
+						timestamp: Date.now(),
+					}),
+				});
+				const verdict = await judge.judgeText(text);
+				expect(verdict.failClosed).toBe(true);
+				expect(verdict.clean).toBe(false);
+				expect(verdict.error).toBeDefined();
+				expect(verdict.spans.map((s) => text.slice(s.start, s.end))).toContain(SECRET);
+				expect(verdict.calls).toBe(1);
+			}
+		});
+
+		test("classify 抛异常或 reject 时不穿透抛出，按 fail_closed 掩码未验证候选", async () => {
+			const SECRET = "PluginCrash99";
+			const text = `密码 ${SECRET} 不能明文泄露`;
+
+			// gate 阶段异步 reject
+			const gateRejectJudge = createSystemOneJudge({
+				classify: async () => {
+					throw new Error("plugin classifier socket hang up");
+				},
+			});
+			const gateVerdict = await gateRejectJudge.judgeText(text);
+			expect(gateVerdict.failClosed).toBe(true);
+			expect(gateVerdict.clean).toBe(false);
+			expect(gateVerdict.error).toContain("socket hang up");
+			expect(gateVerdict.spans.map((s) => text.slice(s.start, s.end))).toContain(SECRET);
+
+			// 候选批阶段同步抛出
+			let callIndex = 0;
+			const batchThrowJudge = createSystemOneJudge({
+				classify: () => {
+					callIndex += 1;
+					if (callIndex === 1) {
+						return Promise.resolve({
+							api: "typesafe-system-one",
+							provider: "fake",
+							model: "jev-fake",
+							answers: { gate: { type: "bool", probability: 0.99 } },
+							stopReason: "stop",
+							timestamp: Date.now(),
+						});
+					}
+					throw new Error("batch sync crash");
+				},
+			});
+			const batchVerdict = await batchThrowJudge.judgeText(text);
+			expect(batchVerdict.failClosed).toBe(true);
+			expect(batchVerdict.clean).toBe(false);
+			expect(batchVerdict.error).toContain("batch sync crash");
+			expect(batchVerdict.spans.map((s) => text.slice(s.start, s.end))).toContain(SECRET);
+		});
 	});
 
 	describe("classify 调用并发信号量（默认 8 路，跨 judgeText 共享）", () => {

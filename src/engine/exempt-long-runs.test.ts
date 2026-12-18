@@ -48,4 +48,29 @@ describe("exemptLongRuns", () => {
 		const spans = [s(0, 5), s(10, 20)];
 		expect(exemptLongRuns("plain text only", spans)).toEqual(spans);
 	});
+
+	test("压缩 JSON（≥2048 字符无空白）中的密钥不被豁免", () => {
+		const sk = "sk-live-minifiedjson0123456789abcdef";
+		const minified = JSON.stringify({
+			padding: Array.from({ length: 120 }, (_, i) => ({ id: i, tag: `item_${i}_value` })),
+			apiKey: sk,
+			googleKey: AIZA,
+		});
+		expect(minified.length).toBeGreaterThanOrEqual(2048);
+		expect(/\s/.test(minified)).toBe(false);
+		const skStart = minified.indexOf(sk);
+		const aizaStart = minified.indexOf(AIZA);
+		const spans: Span[] = [
+			{ start: skStart, end: skStart + sk.length, detector: "openai-key" },
+			{ start: aizaStart, end: aizaStart + AIZA.length, detector: "google-api-key" },
+		];
+		expect(exemptLongRuns(minified, spans)).toEqual(spans);
+	});
+
+	test("超长企业级 JWT（≥2048 字符无空白）不被豁免", () => {
+		const longJwt = `eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.${"eyJyb2xlcyI6WyJhZG1pbiJdfQ".repeat(90)}.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c`;
+		expect(longJwt.length).toBeGreaterThanOrEqual(2048);
+		const spans: Span[] = [{ start: 0, end: longJwt.length, detector: "jwt" }];
+		expect(exemptLongRuns(longJwt, spans)).toEqual(spans);
+	});
 });

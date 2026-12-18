@@ -11,11 +11,51 @@
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
+	candidateSpans,
+	compileRegexDetector,
+	detectRegexSpans,
+	extractCandidates,
+	mergeSpans,
+} from "../engine/index.ts";
+import { DEFAULT_DETECTOR_SPECS } from "./detectors.ts";
+import {
 	createMaskingPipeline,
 	type AnyMaskingPipeline,
 	type MaskingPipelineOptions,
 } from "./pipeline.ts";
+import { redactSpansWithRegistry } from "./registry.ts";
 import { maskMessageTree, maskMessageTreeAsync } from "./walk.ts";
+
+const EMERGENCY_DETECTOR = "keep-secret-emergency";
+const emergencyDetectors = DEFAULT_DETECTOR_SPECS.map(compileRegexDetector);
+const emergencyTemplates = new Map<string, string>([
+	...emergencyDetectors.map((d): [string, string] => [d.name, d.template]),
+	[EMERGENCY_DETECTOR, "key-{hash}"],
+]);
+
+/** 出站钩子未预期异常时的末级本地 fail_closed 兜底，防止宿主 ExtensionRunner.emitContext
+ *  吞错后放行明文。 */
+function applyEmergencyFailClosed(
+	pipeline: AnyMaskingPipeline,
+	messages: Parameters<typeof maskMessageTree>[0],
+	ctx: ExtensionContext,
+	error: unknown,
+): { messages: Parameters<typeof maskMessageTree>[0] } {
+	maskMessageTree(messages, (text) => {
+		const regexHits = detectRegexSpans(emergencyDetectors, text);
+		const candidateHits = candidateSpans(extractCandidates(text), EMERGENCY_DETECTOR);
+		const merged = mergeSpans([...regexHits, ...candidateHits]);
+		return redactSpansWithRegistry(text, merged, pipeline.registry, emergencyTemplates).text;
+	});
+	if (ctx.hasUI) {
+		const msg = error instanceof Error ? error.message : String(error);
+		ctx.ui.notify(
+			`pi-keep-secret: unexpected egress masking error, emergency fail_closed fallback applied — ${msg}`,
+			"error",
+		);
+	}
+	return { messages };
+}
 
 export interface EgressMaskingOptions extends MaskingPipelineOptions {
 	/** 复用既有管线（与掩码压缩等扩展共享注册表）；提供时优先于 detectors/judge/registry/cleanCache。 */
@@ -31,13 +71,17 @@ export function createEgressMaskingExtension(options: EgressMaskingOptions = {})
 		pi.on("context_with_system", (event, ctx) => {
 			if ("mask" in pipeline) {
 				// judge 接线：异步完整掩码（入口一次查 clean → judge → regex → 一次写）
-				return maskMessageTreeAsync(event.messages, (text) => pipeline.mask(text, ctx)).then(
-					() => ({ messages: event.messages }),
-				);
+				return maskMessageTreeAsync(event.messages, (text) => pipeline.mask(text, ctx))
+					.then(() => ({ messages: event.messages }))
+					.catch((error) => applyEmergencyFailClosed(pipeline, event.messages, ctx, error));
 			}
 			// regex 快路径：同步掩码（clean cache 短路 → 检测 → 写入结论）
-			maskMessageTree(event.messages, pipeline.maskText);
-			return { messages: event.messages };
+			try {
+				maskMessageTree(event.messages, pipeline.maskText);
+				return { messages: event.messages };
+			} catch (error) {
+				return applyEmergencyFailClosed(pipeline, event.messages, ctx, error);
+			}
 		});
 	};
 }

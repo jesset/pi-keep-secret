@@ -8,11 +8,20 @@
  * 候选,由 judge 结合上下文甄别。
  */
 
-/** judge 候选:[start, end) 区间 + 值(修剪后,span 与值同步收窄)。 */
+import type { Span } from "./span";
+
+/** 候选在原文中的一次出现区间 [start, end)。 */
+export interface CandidateOccurrence {
+	start: number;
+	end: number;
+}
+
+/** judge 候选:首个 [start, end) 区间 + 值 + 原文内全部出现区间(用于全量掩码)。 */
 export interface Candidate {
 	start: number;
 	end: number;
 	value: string;
+	occurrences: CandidateOccurrence[];
 }
 
 /** ASCII 高熵候选串:字母数字开头,后接凭据/密码常见字符(含 !@#$%&* 等)。 */
@@ -51,7 +60,19 @@ export function extractCandidates(text: string, minLength = 6): Candidate[] {
 	const inUrl = (pos: number): boolean =>
 		urlSpans.some(([s, e]) => s <= pos && pos < e);
 
-	const out = new Map<string, Candidate>();
+	const byValue = new Map<string, Map<string, CandidateOccurrence>>();
+	const record = (value: string, start: number, end: number): void => {
+		let spans = byValue.get(value);
+		if (spans === undefined) {
+			spans = new Map();
+			byValue.set(value, spans);
+		}
+		const key = `${start}:${end}`;
+		if (!spans.has(key)) {
+			spans.set(key, { start, end });
+		}
+	};
+
 	// 凭据暗示参数值:区间在 URL 内但单独成候选
 	for (const m of text.matchAll(URL_CRED_PARAM_RE)) {
 		const value = m[1];
@@ -60,17 +81,16 @@ export function extractCandidates(text: string, minLength = 6): Candidate[] {
 		}
 		const end = (m.index ?? 0) + m[0].length; // 捕获组在模式末尾,值区间的终点即匹配终点
 		const start = end - value.length;
-		out.set(`${start}:${end}:${value}`, { start, end, value });
+		record(value, start, end);
 	}
 
-	const seen = new Map<string, number>();
 	for (const m of text.matchAll(CANDIDATE_RE)) {
 		const start = m.index ?? 0;
 		const value = m[0].replace(/[.:]+$/, "");
 		if (!value) {
 			continue;
 		}
-		if (inUrl(start) || value.length < minLength || seen.has(value)) {
+		if (inUrl(start) || value.length < minLength) {
 			continue;
 		}
 		if (value.includes("...") || value.includes("…")) {
@@ -79,16 +99,33 @@ export function extractCandidates(text: string, minLength = 6): Candidate[] {
 		if (value.length > MAX_CANDIDATE_LEN) {
 			continue;
 		}
-		seen.set(value, start);
+		record(value, start, start + value.length);
 	}
-	for (const [value, start] of seen) {
-		const end = start + value.length;
-		const key = `${start}:${end}:${value}`;
-		if (!out.has(key)) {
-			out.set(key, { start, end, value });
-		}
+
+	const out: Candidate[] = [];
+	for (const [value, spanMap] of byValue) {
+		const occurrences = [...spanMap.values()].sort(
+			(a, b) => a.start - b.start || a.end - b.end,
+		);
+		const first = occurrences[0];
+		out.push({ start: first.start, end: first.end, value, occurrences });
 	}
-	return [...out.values()].sort(
+	return out.sort(
 		(a, b) => a.start - b.start || a.end - b.end || (a.value < b.value ? -1 : a.value > b.value ? 1 : 0),
 	);
+}
+
+/** 将候选列表的全部出现位置展开为 Span(相对原文加上 offset)。 */
+export function candidateSpans(
+	candidates: readonly Candidate[],
+	detector: string,
+	offset = 0,
+): Span[] {
+	const out: Span[] = [];
+	for (const candidate of candidates) {
+		for (const occ of candidate.occurrences) {
+			out.push({ start: offset + occ.start, end: offset + occ.end, detector });
+		}
+	}
+	return out;
 }

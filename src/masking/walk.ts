@@ -41,41 +41,55 @@ function leaf(get: () => string, set: (value: string) => void): TextLeaf {
 }
 
 /** 对象上字符串槽位的叶（非字符串值不枚举——豁免规则的实现点之一）。 */
-function stringSlotLeaves(holder: object, key: string | number, current: unknown): TextLeaf[] {
+function stringSlotLeaves(
+	holder: object,
+	key: string | number,
+	current: unknown,
+	visited: WeakSet<object>,
+): TextLeaf[] {
 	if (typeof current === "string") {
 		const record = holder as Record<string | number, string>;
 		return [leaf(() => record[key], (value) => { record[key] = value; })];
 	}
 	if (current !== null && typeof current === "object") {
-		return jsonStringLeaves(current);
+		return jsonStringLeaves(current, visited);
 	}
 	return [];
 }
 
 /**
- * 深遍历 JSON 值的字符串叶（toolCall.arguments 用；数组/嵌套对象全下钻）。
+ * 深遍历 JSON 值的字符串叶（toolCall.arguments 用；数组/嵌套对象全下钻，
+ * WeakSet 防循环引用栈溢出）。
  */
-function jsonStringLeaves(value: unknown): TextLeaf[] {
+function jsonStringLeaves(value: unknown, visited = new WeakSet<object>()): TextLeaf[] {
 	const leaves: TextLeaf[] = [];
+	if (value === null || typeof value !== "object") {
+		return leaves;
+	}
+	if (visited.has(value)) {
+		return leaves;
+	}
+	visited.add(value);
 	if (Array.isArray(value)) {
 		for (let i = 0; i < value.length; i++) {
-			leaves.push(...stringSlotLeaves(value, i, value[i]));
+			leaves.push(...stringSlotLeaves(value, i, value[i], visited));
 		}
 		return leaves;
 	}
-	if (value && typeof value === "object") {
-		for (const key of Object.keys(value)) {
-			leaves.push(...stringSlotLeaves(value, key, (value as Record<string, unknown>)[key]));
-		}
+	for (const key of Object.keys(value)) {
+		leaves.push(...stringSlotLeaves(value, key, (value as Record<string, unknown>)[key], visited));
 	}
 	return leaves;
 }
 
 /** 内容数组的 text 块（ImageContent.data 等非文本叶不枚举）。 */
 function textPartLeaves(parts: (TextContent | ImageContent)[]): TextLeaf[] {
+	if (!Array.isArray(parts)) {
+		return [];
+	}
 	const leaves: TextLeaf[] = [];
 	for (const part of parts) {
-		if (part.type === "text") {
+		if (part && part.type === "text" && typeof part.text === "string") {
 			leaves.push(leaf(() => part.text, (value) => { part.text = value; }));
 		}
 	}
@@ -94,10 +108,11 @@ function stringOrPartsLeaves(message: { content: string | (TextContent | ImageCo
 function systemProseLeaves(message: SystemMessage): TextLeaf[] {
 	const leaves = stringOrPartsLeaves(message);
 	const sections = message.sections;
-	if (sections !== undefined) {
+	if (sections !== undefined && sections !== null && typeof sections === "object") {
+		const visited = new WeakSet<object>([sections]);
 		for (const key of Object.keys(sections)) {
 			if (typeof sections[key] === "string") {
-				leaves.push(...stringSlotLeaves(sections, key, sections[key]));
+				leaves.push(...stringSlotLeaves(sections, key, sections[key], visited));
 			}
 		}
 	}

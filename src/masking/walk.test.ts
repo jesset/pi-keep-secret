@@ -202,4 +202,16 @@ describe("遍历器 parity（同步/异步执行器共享 collectTextLeaves）",
 		);
 		expect(assistantVisits.map((t) => t.match(/A[0-9]/)![0])).toEqual(["A1", "A2", "A3", "A4", "A5"]);
 	});
+
+	test("toolCall.arguments 存在循环引用时不栈溢出且正常掩码字符串叶", () => {
+		const args: Record<string, unknown> = { secret: "SECRET-CYCLE" };
+		args.self = args;
+		const message = {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "c1", name: "t", arguments: args }],
+		} as unknown as AgentMessage;
+
+		maskMessageTree([message], (text) => `${text}[M]`);
+		expect(args.secret).toBe("SECRET-CYCLE[M]");
+	});
 });

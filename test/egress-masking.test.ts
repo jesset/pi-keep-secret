@@ -11,6 +11,7 @@ import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type, type ImageContent, type TextContent } from "@earendil-works/pi-ai";
 import { makePlaceholder } from "../src/engine/index.ts";
 import { createEgressMaskingExtension } from "../src/masking/extension.ts";
+import { createMaskingPipeline } from "../src/masking/pipeline.ts";
 import { createHarnessSession, requestText } from "../src/harness/fake-session.ts";
 
 /**
@@ -370,6 +371,28 @@ describe("T2 出站掩码：context_with_system 消息树遍历", () => {
 			expect(text).toContain("sk-G");
 			expect(text).toContain("sk-Gx");
 			expect(text.match(/sk-Gx?/g)).toHaveLength(2);
+		} finally {
+			h.dispose();
+		}
+	});
+
+	test("管线抛未预期异常时不向宿主 fail-open，紧急 fail_closed 兜底掩码出站", async () => {
+		const base = createMaskingPipeline();
+		const brokenPipeline = {
+			...base,
+			maskText: () => {
+				throw new Error("simulated pipeline bug");
+			},
+		};
+		const h = await createHarnessSession({
+			extensionFactories: [createEgressMaskingExtension({ pipeline: brokenPipeline })],
+		});
+		try {
+			h.provider.setScript([{ text: "ok" }]);
+			await h.session.prompt(`secret ${OPENAI_KEY} and password SuperSecretPass99`);
+			const out = requestText(h.provider.requests()[0]);
+			expect(out).not.toContain(OPENAI_KEY);
+			expect(out).not.toContain("SuperSecretPass99");
 		} finally {
 			h.dispose();
 		}

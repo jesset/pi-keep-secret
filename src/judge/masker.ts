@@ -32,7 +32,7 @@ import type {
 	ClassifierModel,
 	ClassifierResult,
 } from "@earendil-works/pi-ai";
-import { extractCandidates, type Span } from "../engine/index.ts";
+import { candidateSpans, extractCandidates, mergeSpans } from "../engine/index.ts";
 import type { JudgeApi, JudgeConfig, JudgeOnMissing } from "../config/loader.ts";
 import type { PlaceholderRegistry } from "../masking/registry.ts";
 import { redactSpansWithRegistry } from "../masking/registry.ts";
@@ -196,11 +196,7 @@ export function createJudgeTextMasker(options: JudgeTextMaskerOptions): JudgeTex
 	 *  候选未获判定结论，一律掩码（与 regex 阶段共享掩码尾段，幂等过滤已是
 	 *  伪值的候选，防嵌套）。 */
 	const maskUnverifiedLocally = (text: string): string => {
-		const spans: Span[] = extractCandidates(text, minCandidateLength).map((candidate) => ({
-			start: candidate.start,
-			end: candidate.end,
-			detector: detectorName,
-		}));
+		const spans = mergeSpans(candidateSpans(extractCandidates(text, minCandidateLength), detectorName));
 		return redactSpansWithRegistry(text, spans, registry, templates).text;
 	};
 
