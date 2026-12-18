@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-18
+
 ### Security
 
 - **消除 Judge 重复密钥明文泄漏（P0）**：`extractCandidates` 新增 `occurrences` 列表并导出 `candidateSpans`，对同一文本中重复出现的低熵密钥在命中与 `fail_closed` 路径下全部替换，同时保持每个唯一候选值只向 Judge 提问一次。
