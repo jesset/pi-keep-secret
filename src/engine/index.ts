@@ -20,4 +20,5 @@ export { candidateSpans, extractCandidates } from "./candidate";
 export { makePlaceholder } from "./placeholder";
 export type { Replacement, PlaceholderIssuer, RedactOptions } from "./redact";
 export { redactText } from "./redact";
+export type { UnmaskOptions } from "./unmask";
 export { unmaskText } from "./unmask";

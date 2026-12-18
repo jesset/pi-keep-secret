@@ -187,6 +187,58 @@ describe("T5 judge 出站扩展（接缝 1）", () => {
 		}
 	});
 
+	test("judge 故障后恢复时清除 keep-secret-judge 状态栏告警，且海量 fail_closed 不驱逐已确认密钥", async () => {
+		let healthy = false;
+		const statuses: Array<string | undefined> = [];
+		const ctx = {
+			hasUI: true,
+			ui: {
+				notify: () => {},
+				setStatus: (_key: string, text: string | undefined) => {
+					statuses.push(text);
+				},
+			},
+		} as unknown as ExtensionContext;
+
+		const healthyClassify = scriptClassify({ gate: () => 0.01, candidate: () => 0.01 });
+		const pipeline = createMaskingPipeline({
+			registryLimit: 4,
+			judge: {
+				config: { provider: MODEL_REF.provider, modelId: MODEL_REF.modelId },
+				resolveModel: () => fakeClassifierModel(),
+				classify: async (_model, context) => {
+					if (!healthy) {
+						return {
+							api: "typesafe-system-one",
+							provider: "fake",
+							model: "jev-fake",
+							answers: {},
+							stopReason: "error",
+							errorMessage: "temporary outage",
+							timestamp: Date.now(),
+						};
+					}
+					return healthyClassify.classify(context);
+				},
+			},
+		});
+
+		// 先确认一个真实 regex 密钥
+		const realPh = pipeline.registry.issue(OPENAI_KEY, "sk-{hash}", "confirmed");
+		// 故障期间掩码一段含大量 ≥6 字符单词的文本（远超 registryLimit=4）
+		await pipeline.mask(
+			"alpha111 beta2222 gamma333 delta444 epsilon5 zeta6666 theta777 lambda88",
+			ctx,
+		);
+		expect(pipeline.registry.has(realPh)).toBe(true);
+		expect(statuses.some((s) => typeof s === "string" && s.includes("fail_closed"))).toBe(true);
+
+		// 恢复后再次判定健康文本：状态栏应被清除（undefined）
+		healthy = true;
+		await pipeline.mask("clean healthy text", ctx);
+		expect(statuses[statuses.length - 1]).toBeUndefined();
+	});
+
 	test("classifier 模型缺失（默认 fail_closed）：未验证候选一律掩码，regex 层共存，零真值出站", async () => {
 		// 缺省 resolveModel → ctx.modelRegistry.findOfType("classifier", ...)
 		// harness 注册表没有该模型 → 模型缺失路径（spec 故事 19：down

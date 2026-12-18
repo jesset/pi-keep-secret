@@ -43,9 +43,21 @@ function applyEmergencyFailClosed(
 ): { messages: Parameters<typeof maskMessageTree>[0] } {
 	maskMessageTree(messages, (text) => {
 		const regexHits = detectRegexSpans(emergencyDetectors, text);
-		const candidateHits = candidateSpans(extractCandidates(text), EMERGENCY_DETECTOR);
-		const merged = mergeSpans([...regexHits, ...candidateHits]);
-		return redactSpansWithRegistry(text, merged, pipeline.registry, emergencyTemplates).text;
+		const afterRegex = redactSpansWithRegistry(
+			text,
+			regexHits,
+			pipeline.registry,
+			emergencyTemplates,
+			"confirmed",
+		).text;
+		const candidateHits = mergeSpans(candidateSpans(extractCandidates(afterRegex), EMERGENCY_DETECTOR));
+		return redactSpansWithRegistry(
+			afterRegex,
+			candidateHits,
+			pipeline.registry,
+			emergencyTemplates,
+			"ephemeral",
+		).text;
 	});
 	if (ctx.hasUI) {
 		const msg = error instanceof Error ? error.message : String(error);

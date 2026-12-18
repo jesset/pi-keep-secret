@@ -120,4 +120,22 @@ describe("extractCandidates", () => {
 		const starts = cands.map((c) => c.start);
 		expect([...starts].sort((a, b) => a - b)).toEqual(starts);
 	});
+
+	test("URL Basic Auth、Fragment 凭据参数、扩展参数名、符号前缀/含 ^ 密码及 .env 赋值均能抽取", () => {
+		expect(values("connect https://admin:DbPass99!@db.internal:5432/app")).toContain("DbPass99!");
+		expect(values("redis://:RedisAuth88@127.0.0.1:6379")).toContain("RedisAuth88");
+		expect(values("redirect https://app.example.com/cb#access_token=frag_tok_12345678")).toContain(
+			"frag_tok_12345678",
+		);
+		expect(values("url https://x.io/p?pwd=MyPwd9988&apikey=ApiKey7766")).toEqual(
+			expect.arrayContaining(["MyPwd9988", "ApiKey7766"]),
+		);
+		expect(values("password is !StartSym99 and Abc^123!xyz")).toEqual(
+			expect.arrayContaining(["!StartSym99", "Abc^123!xyz"]),
+		);
+		const envCands = extractCandidates("DB_PASS=EnvPass99\nBACKUP_PASS=EnvPass99", 6);
+		const envPass = envCands.find((c) => c.value === "EnvPass99");
+		expect(envPass).toBeDefined();
+		expect(envPass!.occurrences).toHaveLength(2);
+	});
 });

@@ -169,7 +169,8 @@ export function createMaskingPipeline(
 	};
 
 	const base: MaskingPipelineBase = {
-		unmaskText: (text) => unmaskText(text, registry.snapshot()),
+		unmaskText: (text) =>
+			unmaskText(text, registry.snapshot(), { minPrefixLengths: registry.minPrefixLengths() }),
 		registry,
 		applyDetectors(specs) {
 			// 幂等：相同检测器集 no-op（loader 键序稳定，序列化可作等值判定），

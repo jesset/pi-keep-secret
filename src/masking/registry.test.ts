@@ -105,4 +105,24 @@ describe("伪值注册表", () => {
 		// ... and that re-issued form then sticks (first-issuer-wins restarts).
 		expect(registry.issue("sk-EVICTUNIFY03", "sk-{hash}")).toBe(ghpForm);
 	});
+
+	test("已确认密钥与 fail_closed 临时池隔离：海量 ephemeral 写入绝不驱逐 confirmed 密钥", () => {
+		const registry = createPlaceholderRegistry({ limit: 3 });
+		const confirmed = registry.issue("sk-REALCONFIRMED01", "sk-{hash}", "confirmed");
+		for (let i = 0; i < 20; i++) {
+			registry.issue(`ordinaryWord_${i}_failclosed`, "key-{hash}", "ephemeral");
+		}
+		expect(registry.has(confirmed)).toBe(true);
+		expect(registry.get(confirmed)).toBe("sk-REALCONFIRMED01");
+
+		// 先在 fail_closed 期间以 ephemeral 签发、后被确认为 confirmed 时原地晋升并保持原形态
+		const firstEphemeral = registry.issue("MyRealPass999", "key-{hash}", "ephemeral");
+		const promoted = registry.issue("MyRealPass999", "sk-{hash}", "confirmed");
+		expect(promoted).toBe(firstEphemeral);
+		for (let i = 20; i < 40; i++) {
+			registry.issue(`moreNoiseWord_${i}`, "key-{hash}", "ephemeral");
+		}
+		expect(registry.has(promoted)).toBe(true);
+		expect(registry.get(promoted)).toBe("MyRealPass999");
+	});
 });

@@ -23,6 +23,7 @@ import { createCleanCache } from "../src/cache/index.ts";
 import { createEgressMaskingExtension } from "../src/masking/extension.ts";
 import { createMaskingPipeline } from "../src/masking/index.ts";
 import { createHarnessSession, requestText } from "../src/harness/fake-session.ts";
+import { recordingContext, registerExtension } from "./helpers.ts";
 
 /** 正式扩展入口（目录扩展 index.ts 工厂，读 JSON 配置）。 */
 const EXTENSION_ENTRY = join(import.meta.dir, "..", "extension", "index.ts");
@@ -160,6 +161,40 @@ describe("T4 检测器 JSON 配置端到端（真实扩展入口 + 临时配置�
 			expect(text).toMatch(/sk-[A-Z2-7]{12}/);
 			// 自定义检测器未生效：corp 形状按原样放行（错误经 loader.get().errors 可见）
 			expect(text).toContain(CORP_KEY);
+		} finally {
+			h.dispose();
+		}
+	});
+
+	test("配置错误在 session_start 即时上报（早于首轮出站请求）", () => {
+		const badPath = tempConfig(JSON.stringify({ unknownKey: true }));
+		const { factory } = createConfiguredMaskingExtension({ configPath: badPath });
+		const reg = registerExtension(factory);
+		const rec = recordingContext();
+		const handlers = reg.events.get("session_start") ?? [];
+		expect(handlers.length).toBeGreaterThan(0);
+		for (const handler of handlers) {
+			handler({ type: "session_start", reason: "startup" }, rec.ctx);
+		}
+		expect(rec.notifications.some((n) => n.type === "error" && n.message.includes("unknownKey"))).toBe(
+			true,
+		);
+	});
+
+	test("含 judge 段的损坏配置不静默退回纯 regex：启用 fail_closed 保护低熵密码", async () => {
+		const badJudgeConfig = tempConfig(
+			JSON.stringify({
+				$schema: "https://example.com/schema.json", // 未知顶级键触发整体配置错误
+				judge: { provider: "litellm", modelId: "typesafe/jev-latest" },
+			}),
+		);
+		const { factory } = createConfiguredMaskingExtension({ configPath: badJudgeConfig });
+		const h = await createHarnessSession({ extensionFactories: [factory] });
+		try {
+			h.provider.setScript([{ text: "ok" }]);
+			await h.session.prompt("部署密码 MyBrokenCfgPass99 请确认");
+			const out = requestText(h.provider.requests()[0]);
+			expect(out).not.toContain("MyBrokenCfgPass99");
 		} finally {
 			h.dispose();
 		}

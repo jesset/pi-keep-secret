@@ -189,15 +189,15 @@ export function createJudgeTextMasker(options: JudgeTextMaskerOptions): JudgeTex
 	let notifiedModelMissing = false;
 	let notifiedApiPreference = false;
 	let notifiedError: string | undefined;
+	let statusBarActive = false;
 	let modelMissing = false;
 	let wire: JudgeWire | undefined;
 
 	/** 模型缺失的 fail_closed 兜底：与 classify 故障同路径——该文本抽取出的
-	 *  候选未获判定结论，一律掩码（与 regex 阶段共享掩码尾段，幂等过滤已是
-	 *  伪值的候选，防嵌套）。 */
+	 *  候选未获判定结论，一律写入 ephemeral 池掩码（避免驱逐已确认密钥）。 */
 	const maskUnverifiedLocally = (text: string): string => {
 		const spans = mergeSpans(candidateSpans(extractCandidates(text, minCandidateLength), detectorName));
-		return redactSpansWithRegistry(text, spans, registry, templates).text;
+		return redactSpansWithRegistry(text, spans, registry, templates, "ephemeral").text;
 	};
 
 	const mask = async (text: string, ctx: ExtensionContext): Promise<JudgeLayerOutcome> => {
@@ -231,6 +231,7 @@ export function createJudgeTextMasker(options: JudgeTextMaskerOptions): JudgeTex
 								? "pi-keep-secret judge degraded (regex layer only)"
 								: "pi-keep-secret judge fail_closed (classifier model missing)",
 						);
+						statusBarActive = true;
 					}
 				}
 				if (onMissing === "regex_only") {
@@ -276,6 +277,10 @@ export function createJudgeTextMasker(options: JudgeTextMaskerOptions): JudgeTex
 			}
 			// classify 通道绑定首次解析到的 modelRegistry 与模型（会话生命周期稳定）
 			modelMissing = false;
+			if (statusBarActive && ctx.hasUI) {
+				ctx.ui.setStatus(STATUS_KEY, undefined);
+				statusBarActive = false;
+			}
 			const channel: ClassifyChannel =
 				options.classify ?? ((m, context) => ctx.modelRegistry.classify(m, context));
 			judge = createSystemOneJudge({
@@ -297,16 +302,26 @@ export function createJudgeTextMasker(options: JudgeTextMaskerOptions): JudgeTex
 						"warning",
 					);
 					ctx.ui.setStatus(STATUS_KEY, "pi-keep-secret judge fail_closed");
+					statusBarActive = true;
 				}
+			}
+		} else if (statusBarActive) {
+			notifiedError = undefined;
+			statusBarActive = false;
+			if (ctx.hasUI) {
+				ctx.ui.setStatus(STATUS_KEY, undefined);
 			}
 		}
 		status.truncatedCandidates += verdict.truncatedCandidates;
 		if (!verdict.clean) {
 			// 非 clean 结论（命中/gate 命中/fail_closed）：掩码 span，结论 masked
-			// ——管线据此记墓碑（永不缓存干净、每轮重判）
-			// 幂等与签发在共享尾段内完成（redactSpansWithRegistry：已是本注册表
-			// 伪值的命中跳过，防嵌套；与 regex 阶段同语义）
-			return { text: redactSpansWithRegistry(text, verdict.spans, registry, templates).text, verdict: "masked" };
+			// ——管线据此记墓碑（永不缓存干净、每轮重判）；failClosed 写入 ephemeral 池，
+			// 防止故障期大量普通词元驱逐已确认密钥
+			const tier = verdict.failClosed ? "ephemeral" : "confirmed";
+			return {
+				text: redactSpansWithRegistry(text, verdict.spans, registry, templates, tier).text,
+				verdict: "masked",
+			};
 		}
 		return { text, verdict: "clean" };
 	};

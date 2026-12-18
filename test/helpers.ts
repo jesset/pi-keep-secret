@@ -91,15 +91,23 @@ export function emptyJudgeStatus(): JudgeStatus {
  *  （与 pi 同一调用面；其余注册面为 no-op）。commands 直测与 e2e 共用
  *  同一替身（架构评审候选 4：替身一份，防测试口径漂移）。 */
 export function registerExtension(factory: (pi: ExtensionAPI) => void) {
+	const eventHandlers = new Map<
+		string,
+		Array<(event: unknown, ctx: ExtensionCommandContext) => unknown>
+	>();
 	const registered: {
 		inputHandler?: (
 			event: { type: "input"; text: string },
 			ctx: ExtensionCommandContext,
 		) => unknown;
 		commandHandler?: (args: string, ctx: ExtensionCommandContext) => Promise<void> | void;
-	} = {};
+		events: Map<string, Array<(event: unknown, ctx: ExtensionCommandContext) => unknown>>;
+	} = { events: eventHandlers };
 	const pi = {
 		on: (event: string, handler: unknown) => {
+			const list = eventHandlers.get(event) ?? [];
+			list.push(handler as (event: unknown, ctx: ExtensionCommandContext) => unknown);
+			eventHandlers.set(event, list);
 			if (event === "input") {
 				registered.inputHandler = handler as NonNullable<typeof registered.inputHandler>;
 			}
@@ -124,6 +132,7 @@ export function recordingContext(mode: "tui" | "print" | "rpc" = "tui", hasUI = 
 			notify: (message: string, type?: "info" | "warning" | "error") => {
 				notifications.push({ message, type });
 			},
+			setStatus: () => {},
 		},
 	} as unknown as ExtensionCommandContext;
 	return { ctx, notifications };

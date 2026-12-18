@@ -12,7 +12,7 @@
  * （幂等：unmaskText 对不含伪值的文本原样返回，此处逐叶比对跳过）。
  */
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { unmaskText } from "../engine/index.ts";
+import { unmaskText, type UnmaskOptions } from "../engine/index.ts";
 
 /** AgentMessage 的 assistant 成员（message_end 还原目标）。 */
 export type AssistantMessage = Extract<AgentMessage, { role: "assistant" }>;
@@ -21,6 +21,7 @@ export type AssistantMessage = Extract<AgentMessage, { role: "assistant" }>;
 export function restoreJsonStringsInPlace(
 	value: unknown,
 	tokens: Map<string, string>,
+	options?: UnmaskOptions,
 	visited = new WeakSet<object>(),
 ): boolean {
 	if (value === null || typeof value !== "object") {
@@ -35,12 +36,12 @@ export function restoreJsonStringsInPlace(
 		for (let i = 0; i < value.length; i++) {
 			const item = value[i];
 			if (typeof item === "string") {
-				const text = unmaskText(item, tokens);
+				const text = unmaskText(item, tokens, options);
 				if (text !== item) {
 					value[i] = text;
 					changed = true;
 				}
-			} else if (restoreJsonStringsInPlace(item, tokens, visited)) {
+			} else if (restoreJsonStringsInPlace(item, tokens, options, visited)) {
 				changed = true;
 			}
 		}
@@ -50,12 +51,12 @@ export function restoreJsonStringsInPlace(
 	for (const key of Object.keys(record)) {
 		const item = record[key];
 		if (typeof item === "string") {
-			const text = unmaskText(item, tokens);
+			const text = unmaskText(item, tokens, options);
 			if (text !== item) {
 				record[key] = text;
 				changed = true;
 			}
-		} else if (restoreJsonStringsInPlace(item, tokens, visited)) {
+		} else if (restoreJsonStringsInPlace(item, tokens, options, visited)) {
 			changed = true;
 		}
 	}
@@ -70,6 +71,7 @@ export function restoreJsonStringsInPlace(
 export function restoreAssistantMessageInPlace(
 	message: AssistantMessage,
 	tokens: Map<string, string>,
+	options?: UnmaskOptions,
 ): boolean {
 	if (tokens.size === 0) {
 		return false;
@@ -77,19 +79,19 @@ export function restoreAssistantMessageInPlace(
 	let changed = false;
 	for (const block of message.content) {
 		if (block.type === "text") {
-			const text = unmaskText(block.text, tokens);
+			const text = unmaskText(block.text, tokens, options);
 			if (text !== block.text) {
 				block.text = text;
 				changed = true;
 			}
 		} else if (block.type === "thinking") {
-			const thinking = unmaskText(block.thinking, tokens);
+			const thinking = unmaskText(block.thinking, tokens, options);
 			if (thinking !== block.thinking) {
 				block.thinking = thinking;
 				changed = true;
 			}
 		} else if (block.type === "toolCall") {
-			if (restoreJsonStringsInPlace(block.arguments, tokens)) {
+			if (restoreJsonStringsInPlace(block.arguments, tokens, options)) {
 				changed = true;
 			}
 		}

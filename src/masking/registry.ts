@@ -31,8 +31,12 @@ const DEFAULT_LIMIT = 5000;
 /** Default placeholder hash length (same default as engine makePlaceholder). */
 const DEFAULT_HASH_LENGTH = 12;
 
+/** 注册表条目层级：confirmed（已确认密钥）与 ephemeral（fail_closed 未验证兜底）分池 LRU，
+ *  防止海量未验证词元驱逐已确认密钥映射。 */
+export type PlaceholderTier = "confirmed" | "ephemeral";
+
 export interface PlaceholderRegistryOptions {
-	/** Capacity cap, default 5000; LRU-evicts the oldest writes beyond it. */
+	/** Capacity cap per tier, default 5000; LRU-evicts the oldest writes beyond it. */
 	limit?: number;
 	/** Placeholder hash length, default 12. */
 	hashLength?: number;
@@ -41,13 +45,15 @@ export interface PlaceholderRegistryOptions {
 export interface PlaceholderRegistry {
 	/** Issue a placeholder for a secret (deterministic; "x" suffix on hash
 	 *  collision; first-issuer-wins across templates; write refreshes LRU). */
-	issue(secret: string, template: string): string;
+	issue(secret: string, template: string, tier?: PlaceholderTier): string;
 	/** Whether the value is already a placeholder in this registry (idempotent filtering). */
 	has(placeholder: string): boolean;
 	/** Placeholder → secret; undefined when unregistered. */
 	get(placeholder: string): string | undefined;
 	/** Full placeholder→secret copy (restoration tokens; mutating the copy does not affect the registry). */
 	snapshot(): Map<string, string>;
+	/** Per-placeholder minimum truncated-prefix overlap length (guards against static-prefix false restoration). */
+	minPrefixLengths(): Map<string, number>;
 	/** Current entry count. */
 	readonly size: number;
 	/** Clear (session end / tests). */
@@ -64,6 +70,7 @@ export function redactSpansWithRegistry(
 	spans: readonly Span[],
 	registry: PlaceholderRegistry,
 	templates: Map<string, string>,
+	tier: PlaceholderTier = "confirmed",
 ): { text: string; applied: number } {
 	const applicable = spans.filter((span) => !registry.has(text.slice(span.start, span.end)));
 	if (applicable.length === 0) {
@@ -71,7 +78,7 @@ export function redactSpansWithRegistry(
 	}
 	return {
 		text: redactText(text, applicable, templates, {
-			issuePlaceholder: (secret, detector) => registry.issue(secret, templates.get(detector)!),
+			issuePlaceholder: (secret, detector) => registry.issue(secret, templates.get(detector)!, tier),
 		}).text,
 		applied: applicable.length,
 	};
@@ -83,62 +90,94 @@ export function createPlaceholderRegistry(
 ): PlaceholderRegistry {
 	const limit = options.limit ?? DEFAULT_LIMIT;
 	const hashLength = options.hashLength ?? DEFAULT_HASH_LENGTH;
-	/** placeholder → secret (authoritative LRU entries; Map order = recency). */
-	const entries = new Map<string, string>();
-	/** secret → placeholder (first-issued form; kept in lockstep with `entries`). */
-	const reverse = new Map<string, string>();
+	/** Confirmed secrets: placeholder → secret (LRU isolated from fail_closed churn). */
+	const confirmed = new Map<string, string>();
+	/** Ephemeral fail_closed candidates: placeholder → secret (independent LRU pool). */
+	const ephemeral = new Map<string, string>();
+	/** secret → { placeholder, tier } (first-issued form; kept in lockstep with both pools). */
+	const reverse = new Map<string, { placeholder: string; tier: PlaceholderTier }>();
+	/** placeholder → minimum safe truncated-prefix length (covers static prefix + ≥4 hash chars). */
+	const prefixMins = new Map<string, number>();
 
-	/** Evict the oldest entries beyond the cap, cleaning their reverse mappings. */
-	const evict = (): void => {
-		while (entries.size > limit) {
-			const oldest = entries.keys().next().value;
+	const poolFor = (tier: PlaceholderTier): Map<string, string> =>
+		tier === "confirmed" ? confirmed : ephemeral;
+
+	const lookup = (placeholder: string): string | undefined =>
+		confirmed.get(placeholder) ?? ephemeral.get(placeholder);
+
+	const computeMinPrefix = (placeholder: string, template: string): number => {
+		const hashIndex = template.indexOf("{hash}");
+		if (hashIndex < 0 || hashLength < 4) {
+			return placeholder.length; // 无 {hash} 或极短哈希：禁止截断前缀猜测
+		}
+		const base = Math.min(20, Math.floor(placeholder.length / 2));
+		return Math.min(placeholder.length, Math.max(base, hashIndex + Math.min(hashLength, 4)));
+	};
+
+	/** Evict the oldest entries beyond the cap in one pool, cleaning their reverse mappings. */
+	const evict = (pool: Map<string, string>): void => {
+		while (pool.size > limit) {
+			const oldest = pool.keys().next().value;
 			if (oldest === undefined) break;
-			const secret = entries.get(oldest);
-			entries.delete(oldest);
-			if (secret !== undefined && reverse.get(secret) === oldest) {
+			const secret = pool.get(oldest);
+			pool.delete(oldest);
+			prefixMins.delete(oldest);
+			if (secret !== undefined && reverse.get(secret)?.placeholder === oldest) {
 				reverse.delete(secret);
 			}
 		}
 	};
 
 	return {
-		issue(secret, template) {
+		issue(secret, template, tier = "confirmed") {
 			const pinned = reverse.get(secret);
 			if (pinned !== undefined) {
-				// First-issuer-wins: the suggested template is only a hint; reuse
-				// the pinned form (delete+set refreshes its LRU position).
-				entries.delete(pinned);
-				entries.set(pinned, secret);
-				evict();
-				return pinned;
+				// Promote ephemeral → confirmed in place while preserving first-issued form.
+				if (pinned.tier === "ephemeral" && tier === "confirmed") {
+					ephemeral.delete(pinned.placeholder);
+					confirmed.set(pinned.placeholder, secret);
+					reverse.set(secret, { placeholder: pinned.placeholder, tier: "confirmed" });
+					evict(confirmed);
+					return pinned.placeholder;
+				}
+				const pool = poolFor(pinned.tier);
+				pool.delete(pinned.placeholder);
+				pool.set(pinned.placeholder, secret);
+				evict(pool);
+				return pinned.placeholder;
 			}
 			let placeholder = makePlaceholder(secret, template, hashLength);
-			while (entries.has(placeholder) && entries.get(placeholder) !== secret) {
+			while (lookup(placeholder) !== undefined && lookup(placeholder) !== secret) {
 				placeholder += "x";
 			}
-			// Every write (fresh issuance included) moves to the most recent
-			// position (Map tail = most recently used).
-			entries.delete(placeholder);
-			entries.set(placeholder, secret);
-			reverse.set(secret, placeholder);
-			evict();
+			const pool = poolFor(tier);
+			pool.delete(placeholder);
+			pool.set(placeholder, secret);
+			reverse.set(secret, { placeholder, tier });
+			prefixMins.set(placeholder, computeMinPrefix(placeholder, template));
+			evict(pool);
 			return placeholder;
 		},
 		has(placeholder) {
-			return entries.has(placeholder);
+			return confirmed.has(placeholder) || ephemeral.has(placeholder);
 		},
 		get(placeholder) {
-			return entries.get(placeholder);
+			return lookup(placeholder);
 		},
 		snapshot() {
-			return new Map(entries);
+			return new Map([...ephemeral, ...confirmed]);
+		},
+		minPrefixLengths() {
+			return new Map(prefixMins);
 		},
 		get size() {
-			return entries.size;
+			return confirmed.size + ephemeral.size;
 		},
 		clear() {
-			entries.clear();
+			confirmed.clear();
+			ephemeral.clear();
 			reverse.clear();
+			prefixMins.clear();
 		},
 	};
 }

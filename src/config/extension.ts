@@ -15,7 +15,7 @@
  *   （TUI 可见；print/RPC 模式 UI 为 no-op，错误仍可经 loader.get()
  *   读取，T7 status 展示），掩码本身绝不因配置错误中断（回退默认集）。
  */
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { CleanCache } from "../cache/index.ts";
 import type { ClassifyChannel, ModelResolver } from "../judge/index.ts";
 import { createEgressMaskingExtension } from "../masking/extension.ts";
@@ -63,11 +63,12 @@ export function createConfiguredMaskingExtension(
 		cleanCacheLimit: initial.cleanCache?.limit,
 		cleanCacheTtlMs: initial.cleanCache?.ttlMs,
 	};
+	const judgeFallbackNeeded =
+		initial.judge === undefined && initial.errors.length > 0 && initial.judgeIntended === true;
 	const pipeline: AnyMaskingPipeline =
 		options.pipeline ??
-		(initial.judge === undefined
-			? createMaskingPipeline(pipelineOptions)
-			: createMaskingPipeline({
+		(initial.judge !== undefined
+			? createMaskingPipeline({
 					...pipelineOptions,
 					// judge 正式接线（T8；ADR-0001 内聚进管线构造）：配置段 + 注入点
 					judge: {
@@ -75,7 +76,21 @@ export function createConfiguredMaskingExtension(
 						resolveModel: options.resolveModel,
 						classify: options.classify,
 					},
-				}));
+				})
+			: judgeFallbackNeeded
+				? createMaskingPipeline({
+						...pipelineOptions,
+						// 损坏配置原含 judge 段：不静默降级为纯 regex，保持 fail_closed 兜底
+						judge: {
+							config: {
+								provider: "invalid-config",
+								modelId: "judge-config-error",
+								onMissing: "fail_closed",
+							},
+							resolveModel: () => undefined,
+						},
+					})
+				: createMaskingPipeline(pipelineOptions));
 	// 仅检测器集实质变更才热应用（judge/hashLength/cleanCache 段变更仅新会话
 	// 生效——不重编译、不清统计；分类口径见 ReloadOutcome）
 	loader.subscribe((config, outcome) => {
@@ -86,17 +101,23 @@ export function createConfiguredMaskingExtension(
 
 	/** 已上报过的配置错误（每条只 notify 一次，reload 新错误再报）。 */
 	const reported = new Set<string>();
-	const factory = (pi: ExtensionAPI): void => {
-		pi.on("context_with_system", (_event, ctx) => {
-			for (const error of loader.get().errors) {
-				if (!reported.has(error)) {
-					reported.add(error);
-					ctx.ui.notify(
-						`pi-keep-secret: config error — fell back to the built-in detector set: ${error}`,
-						"error",
-					);
-				}
+	const reportConfigErrors = (ctx: ExtensionContext): void => {
+		for (const error of loader.get().errors) {
+			if (!reported.has(error)) {
+				reported.add(error);
+				ctx.ui.notify(
+					`pi-keep-secret: config error — fell back to the built-in detector set: ${error}`,
+					"error",
+				);
 			}
+		}
+	};
+	const factory = (pi: ExtensionAPI): void => {
+		pi.on("session_start", (_event, ctx) => {
+			reportConfigErrors(ctx);
+		});
+		pi.on("context_with_system", (_event, ctx) => {
+			reportConfigErrors(ctx);
 			return undefined; // 纯通知，不改写消息
 		});
 		createEgressMaskingExtension({ pipeline })(pi);

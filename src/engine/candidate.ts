@@ -24,19 +24,24 @@ export interface Candidate {
 	occurrences: CandidateOccurrence[];
 }
 
-/** ASCII 高熵候选串:字母数字开头,后接凭据/密码常见字符(含 !@#$%&* 等)。 */
-const CANDIDATE_RE = /[A-Za-z0-9][A-Za-z0-9+/_:=.$!@#%&*~-]*/g;
+/** ASCII 高熵候选串：容忍单字符符号前缀（如 !Pass123）及密码常见符号（含 ^!@#$%&* 等）。 */
+const CANDIDATE_RE = /[!@#$%^*_~]?[A-Za-z0-9][A-Za-z0-9+/_:=.$!@#%&*^~-]*/g;
 
-/** URL 区间:URL 内部的高熵串(缩略图/追踪参数/路径 hash)不是凭据,撕成碎片送判定只会误报。 */
-const URL_RE = /(?:(?:https?|ftp):\/\/|www\.)[^\s<>"')\]]+/g;
+/** URI 区间：URL/连接串内部噪声不产碎片，凭据参数与 Basic Auth 密码单独抽取。 */
+const URL_RE = /(?:[a-zA-Z][a-zA-Z0-9+.-]{1,15}:\/\/|www\.)[^\s<>"')\]]+/g;
 
 /**
- * 凭据暗示参数名:api_key/token/secret/key/sig/signature/password/auth/
- * access_token/client_secret,容忍 -/_ 变体、大小写不敏感;其取值单独成
- * 候选——URL 里藏真 key 仍可检出。
+ * 凭据暗示查询/Fragment 参数名，容忍 -/_ 变体与大小写不敏感；其取值单独成候选。
  */
 const URL_CRED_PARAM_RE =
-	/[?&](?:api[_-]?key|access[_-]?token|auth|client[_-]?secret|key|password|secret|sig|signature|token)=([A-Za-z0-9/_:=%.$!~*-]+)/gi;
+	/[?&#](?:api[_-]?key|apikey|access[_-]?token|auth|bearer|client[_-]?secret|code|id[_-]?token|jwt|key|pass(?:w(?:or)?d)?|private[_-]?key|pwd|refresh[_-]?token|secret|session(?:[_-]?id|[_-]?token)?|sig|signature|token|x[_-]?api[_-]?key)=([A-Za-z0-9/_:=%.$!~*^+-]+)/gi;
+
+/** URI Basic Auth / 连接串密码（scheme://user:password@host）：仅抽取密码段。 */
+const URI_BASIC_AUTH_RE =
+	/\b[a-zA-Z][a-zA-Z0-9+.-]{1,15}:\/\/[^\s:@/]{0,64}:([^\s@/]{1,512})(?=@[^\s/:]+)/g;
+
+/** .env / 键值赋值形态（KEY=VALUE，排除尾部 base64 padding `=` 与 `==` 比较）。 */
+const ENV_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_.-]*)=([^=].*)$/;
 
 /** 候选长度上限:超长连续段是 base64/数据载荷而非 credential(真 secret 不会上千字符)。 */
 const MAX_CANDIDATE_LEN = 512;
@@ -73,7 +78,7 @@ export function extractCandidates(text: string, minLength = 6): Candidate[] {
 		}
 	};
 
-	// 凭据暗示参数值:区间在 URL 内但单独成候选
+	// 凭据暗示参数值:区间在 URL/Fragment 内但单独成候选
 	for (const m of text.matchAll(URL_CRED_PARAM_RE)) {
 		const value = m[1];
 		if (value.length < minLength || value.includes("...") || value.includes("…")) {
@@ -84,13 +89,33 @@ export function extractCandidates(text: string, minLength = 6): Candidate[] {
 		record(value, start, end);
 	}
 
+	// URI Basic Auth / 连接串密码（如 https://user:pass@host、redis://:pass@host）
+	for (const m of text.matchAll(URI_BASIC_AUTH_RE)) {
+		const value = m[1];
+		if (value.length < minLength || value.includes("...") || value.includes("…")) {
+			continue;
+		}
+		const end = (m.index ?? 0) + m[0].length;
+		const start = end - value.length;
+		record(value, start, end);
+	}
+
 	for (const m of text.matchAll(CANDIDATE_RE)) {
-		const start = m.index ?? 0;
-		const value = m[0].replace(/[.:]+$/, "");
+		let start = m.index ?? 0;
+		let value = m[0].replace(/[.:]+$/, "");
 		if (!value) {
 			continue;
 		}
-		if (inUrl(start) || value.length < minLength) {
+		if (inUrl(start)) {
+			continue;
+		}
+		// .env / 配置赋值（KEY=VALUE）剥离键名，仅抽取右侧值作为候选（保留 base64 尾部 ==）
+		const assign = ENV_ASSIGN_RE.exec(value);
+		if (assign !== null) {
+			start += assign[1].length + 1;
+			value = assign[2];
+		}
+		if (value.length < minLength) {
 			continue;
 		}
 		if (value.includes("...") || value.includes("…")) {

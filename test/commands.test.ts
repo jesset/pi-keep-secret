@@ -23,7 +23,7 @@ import { createConfiguredMaskingExtension, CONFIG_PATH_ENV } from "../src/config
 import type { MaskedCompactionStatus } from "../src/compaction/index.ts";
 import { createKeepSecretCommandsExtension } from "../src/commands/index.ts";
 import type { JudgeLayerOutcome, JudgeStatus, JudgeTextMasker, JudgeWire } from "../src/judge/index.ts";
-import { createMaskingPipeline } from "../src/masking/index.ts";
+import { createMaskingPipeline, DEFAULT_DETECTOR_SPECS } from "../src/masking/index.ts";
 import { createHarnessSession, requestText } from "../src/harness/fake-session.ts";
 import { emptyJudgeStatus, recordingContext, registerExtension } from "./helpers.ts";
 
@@ -139,7 +139,9 @@ describe("T7 /keep-secret 状态面板", () => {
 			// 检测器配置摘要：来源（默认集）、条数（内置默认集 7 个）、名列表
 			expect(status1).toContain("pi-keep-secret");
 			expect(status1).toContain("built-in defaults (no config file at");
-			expect(status1).toMatch(/detectors\s+7 · mode replace/);
+			expect(status1).toMatch(
+				new RegExp(`detectors\\s+${DEFAULT_DETECTOR_SPECS.length} · mode replace`),
+			);
 			expect(status1).toContain("openai-key");
 			// 注册表条目数：1 个不同 secret → 1 条
 			expect(status1).toMatch(/placeholders\s+1 placeholder issued/);
@@ -199,7 +201,9 @@ describe("T7 /keep-secret 状态面板", () => {
 			).commands,
 			"",
 		);
-		expect(mergeText).toMatch(/detectors\s+8 · mode merge/);
+		expect(mergeText).toMatch(
+			new RegExp(`detectors\\s+${DEFAULT_DETECTOR_SPECS.length + 1} · mode merge`),
+		);
 		expect(mergeText).toContain("corp-api-key");
 	});
 
