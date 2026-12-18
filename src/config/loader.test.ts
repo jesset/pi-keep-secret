@@ -122,7 +122,32 @@ describe("配置加载与校验", () => {
 				fragment: "dup",
 			},
 			{ json: { hashLength: 0 }, fragment: "hashLength" },
+			{ json: { hashLength: 7 }, fragment: "hashLength" },
 			{ json: { hashLength: 999 }, fragment: "hashLength" },
+			{
+				json: {
+					detectors: [{ name: "bad-tpl-num", pattern: "corp-[A-Za-z0-9]{20,}", redactTemplate: 123 }],
+				},
+				fragment: "redactTemplate",
+			},
+			{
+				json: {
+					detectors: [{ name: "bad-tpl-null", pattern: "corp-[A-Za-z0-9]{20,}", redactTemplate: null }],
+				},
+				fragment: "redactTemplate",
+			},
+			{
+				json: {
+					detectors: [{ name: "static-tpl", pattern: "corp-[A-Za-z0-9]{20,}", redactTemplate: "REDACTED" }],
+				},
+				fragment: "{hash}",
+			},
+			{
+				json: {
+					judge: { provider: "litellm", modelId: "jev", redactTemplate: "SECRET" },
+				},
+				fragment: "{hash}",
+			},
 			{ json: { cleanCache: { limit: 0 } }, fragment: "cleanCache" },
 			{ json: { detector: [] }, fragment: "detector" }, // 键名 typo 不被静默忽略
 		];
@@ -230,6 +255,7 @@ describe("配置加载与校验", () => {
 			{ json: { judge: { provider: "litellm", modelId: "jev", batchSize: 0 } }, fragment: "batchSize" },
 			{ json: { judge: { provider: "litellm", modelId: "jev", maxBatches: 1.5 } }, fragment: "maxBatches" },
 			{ json: { judge: { provider: "litellm", modelId: "jev", maxChars: 0 } }, fragment: "maxChars" },
+			{ json: { judge: { provider: "litellm", modelId: "jev", maxChars: 100 } }, fragment: "maxChars" },
 			{ json: { judge: { provider: "litellm", modelId: "jev", minCandidateLength: 0 } }, fragment: "minCandidateLength" },
 			{ json: { judge: { provider: "litellm", modelId: "jev", concurrency: 0 } }, fragment: "concurrency" },
 			{ json: { judge: { provider: "litellm", modelId: "jev", redactTemplate: "" } }, fragment: "redactTemplate" },
@@ -299,7 +325,7 @@ describe("detectorsMode 策略开关（ticket #13 / T13）", () => {
 			...DEFAULT_DETECTOR_SPECS.slice(1),
 			{ name: "corp-api-key", pattern: "corp-[A-Za-z0-9]{20,}", template: "corp-{hash}" },
 		]);
-		expect(config.detectors).toHaveLength(8);
+		expect(config.detectors).toHaveLength(DEFAULT_DETECTOR_SPECS.length + 1);
 	});
 
 	test("merge 同名覆盖行为：内置旧 pattern 不再命中、新 pattern 命中、template 覆盖生效", () => {
@@ -320,8 +346,8 @@ describe("detectorsMode 策略开关（ticket #13 / T13）", () => {
 		const config = loader.get();
 		expect(config.errors).toEqual([]);
 		const compiled = config.detectors.map(compileRegexDetector);
-		// 收紧后的 pattern 不再命中内置旧口径的任意 sk- 密钥（如 sk-ant- 形状）
-		expect(detectRegexSpans(compiled, "旧口径 sk-ant-abcdefghijklmnopqrst0123")).toEqual([]);
+		// 收紧后的 pattern 不再命中内置旧口径的任意 sk- 密钥（如 sk-proj- 形状）
+		expect(detectRegexSpans(compiled, "旧口径 sk-proj-abcdefghijklmnopqrst0123")).toEqual([]);
 		// 新口径命中 openai-key，伪值形状为覆盖后的 template（key-{hash}）
 		const masked = createMaskingPipeline({ detectors: config.detectors }).maskText(
 			"新口径 sk-live-abcdefghijklmnopqrst0123",

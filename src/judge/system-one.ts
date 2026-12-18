@@ -15,7 +15,7 @@
  * 故事 34：判定模型/端点是配置，不是代码）。
  */
 import type { ClassifierContext, ClassifierResult } from "@earendil-works/pi-ai";
-import { extractCandidates, mergeSpans, type Candidate, type Span } from "../engine/index.ts";
+import { candidateSpans, extractCandidates, mergeSpans, type Candidate, type Span } from "../engine/index.ts";
 import { chunkText } from "./chunk.ts";
 import { GATE_QUESTION_NAME, candidateQuestion, gateQuestion } from "./questions.ts";
 
@@ -119,6 +119,24 @@ export function createSystemOneJudge(options: SystemOneJudgeOptions): SystemOneJ
 	const classify = options.classify;
 	const withSlot = createSemaphore(concurrency);
 
+	/** classify 边界异常隔离：自定义/插件分类器同步抛出或异步 reject 时转为
+	 *  error 结果，确保走 fail_closed 路径，绝不让异常穿透到宿主 fail-open 钩子。 */
+	const safeClassify = async (context: ClassifierContext): Promise<ClassifierResult> => {
+		try {
+			return await withSlot(() => Promise.resolve().then(() => classify(context)));
+		} catch (err) {
+			return {
+				api: "unknown",
+				provider: "unknown",
+				model: "unknown",
+				answers: {},
+				stopReason: "error",
+				errorMessage: err instanceof Error ? err.message : String(err),
+				timestamp: Date.now(),
+			};
+		}
+	};
+
 	return {
 		detectorName,
 		async judgeText(text) {
@@ -135,23 +153,15 @@ export function createSystemOneJudge(options: SystemOneJudgeOptions): SystemOneJ
 			};
 			/** fail_closed 兑底：候选未获判定结论 → 一律掩码（真值由注册表本地可恢复）。 */
 			const maskUnverified = (candidates: readonly Candidate[], offset: number): void => {
-				for (const candidate of candidates) {
-					spans.push({
-						start: offset + candidate.start,
-						end: offset + candidate.end,
-						detector: detectorName,
-					});
-				}
+				spans.push(...candidateSpans(candidates, detectorName, offset));
 			};
 			let truncatedCandidates = 0;
 			for (const chunk of chunkText(text, maxChars)) {
 				calls++;
-				const gateResult = await withSlot(() =>
-					classify({
-						state: { text: chunk.text },
-						questions: { [GATE_QUESTION_NAME]: gateQuestion() },
-					}),
-				);
+				const gateResult = await safeClassify({
+					state: { text: chunk.text },
+					questions: { [GATE_QUESTION_NAME]: gateQuestion() },
+				});
 				// classify never-rejects：错误在 stopReason。gate 即失败则该块候选
 				// 全部未验证 → 全掩，且不追加注定失败的候选批（不锤已死的 judge）
 				if (gateResult.stopReason !== "stop") {
@@ -160,9 +170,19 @@ export function createSystemOneJudge(options: SystemOneJudgeOptions): SystemOneJ
 					continue;
 				}
 				const gateAnswer = gateResult.answers[GATE_QUESTION_NAME];
-				const probability =
-					gateAnswer !== undefined && gateAnswer.type === "bool" ? gateAnswer.probability : 0;
-				if (probability < gateThreshold) {
+				if (
+					gateAnswer === undefined ||
+					gateAnswer.type !== "bool" ||
+					!Number.isFinite(gateAnswer.probability)
+				) {
+					if (error === undefined) {
+						error = "judge returned missing or invalid gate answer";
+					}
+					failClosed = true;
+					maskUnverified(extractCandidates(chunk.text, minCandidateLength), chunk.offset);
+					continue;
+				}
+				if (gateAnswer.probability < gateThreshold) {
 					continue; // gate 低短路：不发起候选问题
 				}
 				gateHit = true;
@@ -191,17 +211,15 @@ export function createSystemOneJudge(options: SystemOneJudgeOptions): SystemOneJ
 				const responses = await Promise.all(
 					batches.map(async (batch) => {
 						calls++;
-						return await withSlot(() =>
-							classify({
-								state: {
-									text: chunk.text,
-									candidates: Object.fromEntries(batch.map((c, i) => [String(i), c.value])),
-								},
-								questions: Object.fromEntries(
-									batch.map((_, i) => [`cand_${i}`, candidateQuestion(i)]),
-								),
-							}),
-						);
+						return await safeClassify({
+							state: {
+								text: chunk.text,
+								candidates: Object.fromEntries(batch.map((c, i) => [String(i), c.value])),
+							},
+							questions: Object.fromEntries(
+								batch.map((_, i) => [`cand_${i}`, candidateQuestion(i)]),
+							),
+						});
 					}),
 				);
 				for (const [b, batch] of batches.entries()) {
@@ -214,8 +232,12 @@ export function createSystemOneJudge(options: SystemOneJudgeOptions): SystemOneJ
 					}
 					for (const [i, candidate] of batch.entries()) {
 						const answer = result.answers[`cand_${i}`];
-						if (answer === undefined || answer.type !== "bool") {
-							// stop 结果缺应答：该候选未验证 → 掩码（非「判定非凭据」的丢弃）
+						if (
+							answer === undefined ||
+							answer.type !== "bool" ||
+							!Number.isFinite(answer.probability)
+						) {
+							// stop 结果缺应答或非法概率：该候选未验证 → 掩码（非「判定非凭据」的丢弃）
 							failClosed = true;
 							maskUnverified([candidate], chunk.offset);
 							continue;
@@ -223,11 +245,7 @@ export function createSystemOneJudge(options: SystemOneJudgeOptions): SystemOneJ
 						if (answer.probability < candidateThreshold) {
 							continue; // 判定非凭据：丢弃
 						}
-						spans.push({
-							start: chunk.offset + candidate.start,
-							end: chunk.offset + candidate.end,
-							detector: detectorName,
-						});
+						spans.push(...candidateSpans([candidate], detectorName, chunk.offset));
 					}
 				}
 			}

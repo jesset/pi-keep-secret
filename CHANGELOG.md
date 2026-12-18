@@ -6,6 +6,37 @@
 
 ## [Unreleased]
 
+### Security
+
+- **消除 Judge 重复密钥明文泄漏（P0）**：`extractCandidates` 新增 `occurrences` 列表并导出 `candidateSpans`，对同一文本中重复出现的低熵密钥在命中与 `fail_closed` 路径下全部替换，同时保持每个唯一候选值只向 Judge 提问一次。
+- **消除 Judge Gate 缺应答 Fail-Open（P0）**：Gate 阶段出现缺失应答、非 `bool` 应答或非有限概率时一律走 `fail_closed` 并记墓碑，不再短路放行或写入干净缓存。
+- **收窄 `exemptLongRuns` 防压缩 JSON 与超长 JWT 绕过（P0）**：长段豁免由 `\S{2048,}` 收窄为纯编码字符段 `[A-Za-z0-9+/_-]{2048,}={0,2}`，压缩 JSON、含 `.` 的超长 JWT 与查询串不再被整体豁免，内联 Base64 数据载荷豁免语义保持不变。
+- **防止宿主 `context_with_system` 异常 Fail-Open（P0）**：`createSystemOneJudge` 以 `safeClassify` 隔离插件分类器的同步抛出与异步 reject；消息与参数遍历加入 `WeakSet` 环检测；`context_with_system` 顶层增加本地紧急 `fail_closed` 兜底，避免未预期异常触发 Pi `ExtensionRunner.emitContext` 吞错放行明文。
+- **会话级随机密钥 `HMAC-SHA256` 伪值派生（P2）**：`PlaceholderRegistry` 默认每会话生成 256-bit 随机密钥执行 `HMAC-SHA256`，保留会话内确定性与提示缓存命中，消除低熵密码的离线字典逆推与跨会话关联（程序化接口传 `hmacKey: null` 可选无密钥模式）。
+- **`before_provider_request` 末道残余清扫（P2）**：在供应商序列化请求体发出前同步清扫非豁免文本叶中的正则密钥与会话内已确认密钥（豁免 `tools`、图片 `data` 与签名字段），补齐 `before_agent_start` 强制 `systemPrompt` 与后置扩展注入的纵深防线。
+- **损坏配置不再静默关闭 Judge（P1）**：配置错误提前至 `session_start` 上报；当损坏的 `config.json` 原含 `judge` 段时，装配层保持 `fail_closed` 兜底而不再静默退回纯 regex 模式。
+
+### Added
+
+- **内置默认检测器扩充至 18 项（P1）**：在原有 7 项基础上新增 `anthropic-key`（`sk-ant-…`）、`github-token`（`github_pat_…`、`gh[ousr]_…`）、`aws-temp-access-key-id`（`ASIA…`）、`slack-token`（`xox[par]-…`、`xapp-…`）、`stripe-key`（`sk_live_…`、`rk_live_…`）、`gitlab-pat`（`glpat-…`）、`npm-token`（`npm_…`）、`pypi-token`（`pypi-…`）、`huggingface-token`（`hf_…`）、`pgp-private-key` 与 `uri-basic-auth`（`scheme://user:password@host` 密码段）。
+- **Judge 候选抽取扩展（P1）**：支持 URI Basic Auth 密码、`#fragment` 凭据参数、扩展参数名（`apikey`、`pwd`、`pass`、`bearer`、`jwt`、`session`、`code`、`x-api-key` 等）、单字符符号前缀与含 `^` 的密码，以及 `.env` 键值赋值（`KEY=VALUE`）右侧值抽取。
+- **工具参数对象键掩码与还原（P2）**：出站（主链路与压缩）对 `toolCall.arguments` 对象键执行原位掩码，回程 `restoreJsonStringsInPlace` 同步还原对象键。
+
+### Changed
+
+- **注册表分池隔离 `confirmed` 与 `ephemeral` 条目（P1）**：`PlaceholderRegistry` 将已确认密钥与 `fail_closed` 未验证词元分入独立 LRU 池，海量未验证词元不再驱逐真实密钥映射；同一密钥从 `ephemeral` 升级为 `confirmed` 时原地晋升并保持既有伪值形态。
+- **配置边界校验收紧（P1）**：`hashLength` 下限收紧至 `8..52`；`detectors[].redactTemplate` 与 `judge.redactTemplate` 强制包含 `{hash}` 且拒绝非字符串值；`judge.maxChars` 下限收紧至 `>= 256`。
+- **掩码压缩稳健性增强（P2）**：按 `model.contextWindow` 预算裁剪超长待摘要对话以防溢出压缩死锁；对齐 Pi 1.4.0 的 `isSplitTurn` 拆分回合前缀摘要；`session_before_compact` / `session_before_tree` 全程纳入 `try/catch` 并在缺失模型时防御性取消。
+- **`input` 预检跟随当前生效配置（P2）**：改用 `loader.get().detectors`（按引用缓存编译态），与自定义配置和 `/keep-secret reload` 保持一致。
+
+### Fixed
+
+- **修复 `unmaskText` 静态前缀误还原与碰撞 `x` 后缀串号（P1）**：改为按伪值长度降序的单遍精确替换，仅在未匹配尾部检查截断前缀，并经注册表 `minPrefixLengths` 要求至少覆盖静态前缀后的 4 位哈希字符，彻底消除 PEM 静态头误注入私钥与 `ph`/`phx` 碰撞还原串号。
+- **修复 Judge 恢复后状态栏残留告警（P1）**：Judge 从模型缺失或故障恢复至健康判定后自动清除 `keep-secret-judge` 状态栏标记。
+- **修复 `/keep-secret test` 新会话首次惰性解析判断顺序（P2）**：改为先执行合成样本再读取 `judgeInfo().modelMissing`，新会话在缺失模型 `fail_closed` 下首次自测即正确通过并显示说明。
+- **修复 `/keep-secret reload` 变更提示误报 `detectorsMode`（P2）**：不再把已热应用的 `detectorsMode` 列入仅新会话生效项。
+- **修复并发去重、原子热更新与窄宽折行死循环（P2）**：`pipeline.mask` 对相同未缓存文本叶执行在途 Promise 去重；`applyDetectors` 先编译成功再原子切换内部状态；`wrapVisible` 在 `width=1` 遇 2 列宽 CJK 字符时至少推进一个码点。
+
 ## [0.3.0] - 2026-11-04
 
 ### Changed

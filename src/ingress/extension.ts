@@ -28,7 +28,8 @@ export function createIngressRestorationExtension(options: IngressRestorationOpt
 			if (tokens.size === 0) {
 				return undefined;
 			}
-			return restoreAssistantMessageInPlace(event.message, tokens)
+			const unmaskOptions = { minPrefixLengths: registry.minPrefixLengths() };
+			return restoreAssistantMessageInPlace(event.message, tokens, unmaskOptions)
 				? { message: event.message }
 				: undefined;
 		});
@@ -38,7 +39,9 @@ export function createIngressRestorationExtension(options: IngressRestorationOpt
 				return undefined;
 			}
 			// 原位还原：pi 文档语义——mutate event.input 即改写工具执行参数
-			restoreJsonStringsInPlace(event.input, tokens);
+			restoreJsonStringsInPlace(event.input, tokens, {
+				minPrefixLengths: registry.minPrefixLengths(),
+			});
 			return undefined;
 		});
 	};

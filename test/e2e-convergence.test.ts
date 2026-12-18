@@ -22,7 +22,6 @@ import { afterEach, describe, expect, test } from "bun:test";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "@earendil-works/pi-ai";
 import { CONFIG_PATH_ENV } from "../src/config/index.ts";
-import { makePlaceholder } from "../src/engine/index.ts";
 import { createHarnessSession, requestText } from "../src/harness/fake-session.ts";
 import { createKeepSecretExtension } from "../extension/index.ts";
 import {
@@ -337,36 +336,37 @@ describe("T8 端到端收敛用例（正式组合入口）", () => {
 		});
 		try {
 			const PAD = "context padding for cut point placement. ".repeat(24);
-			// 默认 hashLength=12 下该真值的确定性伪值（与扩展注册表同一算法）
-			const PLACEHOLDER = makePlaceholder(OPENAI_KEY, "sk-{hash}", 12);
+			let placeholder = "";
 			h.provider.setScript([
-				{ text: "first ack" },
+				(req) => {
+					placeholder = requestText(req).match(/sk-[A-Z2-7]{12}/)![0];
+					return { text: "first ack" };
+				},
 				{ text: "second ack" },
 				// 摘要「模型」回显伪值（它只见伪值，只能回显伪值）
-				{ text: `## Critical Context\n- 部署密钥 ${PLACEHOLDER}` },
+				() => ({ text: `## Critical Context\n- 部署密钥 ${placeholder}` }),
 				{ text: "post-compact ack" },
 			]);
 			await h.session.prompt(`deploy with ${OPENAI_KEY}`);
-			const placeholder = requestText(h.provider.requests()[0]).match(/sk-[A-Z2-7]{12}/)![0];
-			expect(placeholder).toBe(PLACEHOLDER);
+			expect(placeholder).toMatch(/^sk-[A-Z2-7]{12}$/);
 			await h.session.prompt(PAD);
 			await h.session.compact();
 
 			// 摘要请求只见伪值；压缩 summary 还原真值落盘（掩码压缩链）
 			const summaryRequest = requestText(h.provider.requests()[2]);
 			expect(summaryRequest).not.toContain(OPENAI_KEY);
-			expect(summaryRequest).toContain(PLACEHOLDER);
+			expect(summaryRequest).toContain(placeholder);
 			const compaction = h.session.sessionManager
 				.getEntries()
 				.find((entry) => entry.type === "compaction");
 			expect(compaction?.summary).toContain(OPENAI_KEY);
-			expect(compaction?.summary).not.toContain(PLACEHOLDER);
+			expect(compaction?.summary).not.toContain(placeholder);
 
 			// 压缩后对话继续：summary（本地真值）与保留区出站重掩码，仍同一伪值
 			await h.session.prompt("continue");
 			const after = requestText(h.provider.requests()[3]);
 			expect(after).not.toContain(OPENAI_KEY);
-			expect(after).toContain(PLACEHOLDER); // 跨压缩伪值一致（确定性 = 还原链成立）
+			expect(after).toContain(placeholder); // 跨压缩伪值一致（会话内确定性 = 还原链成立）
 			// 本地会话历史保留真值
 			expect(JSON.stringify(h.session.messages)).toContain(OPENAI_KEY);
 		} finally {

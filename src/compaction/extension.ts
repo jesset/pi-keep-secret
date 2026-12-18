@@ -53,16 +53,51 @@ import { convertToLlm, prepareBranchEntries, serializeConversation } from "@eare
 import type { Usage } from "@earendil-works/pi-ai";
 import { normalizeContext } from "@earendil-works/pi-ai";
 import type { AnyMaskingPipeline } from "../masking/index.ts";
-import { maskMessageTreeAsync } from "../masking/index.ts";
+import { maskMessageTreeAsync, maskToolCallArgumentKeys } from "../masking/index.ts";
 import {
 	BRANCH_SUMMARY_PREAMBLE,
 	buildBranchPrompt,
 	buildCompactionPrompt,
+	buildTurnPrefixPrompt,
 	SUMMARIZATION_SYSTEM_PROMPT,
 } from "./prompts.ts";
 
 /** 分支摘要 token 预算的保留额（对齐 pi 默认 branchSummary.reserveTokens）。 */
 const BRANCH_RESERVE_TOKENS = 16384;
+/** 溢出压缩窗口估算的保守字符/token 比（偏保守，留足摘要提示词与输出空间）。 */
+const CHARS_PER_TOKEN_BUDGET = 3;
+const OMITTED_MARKER = "\n\n[... earlier messages omitted to fit summarization context window ...]\n\n";
+
+/** 将序列化对话裁剪至模型上下文窗口预算内（防溢出压缩死锁），保留头部目标与尾部近期上下文。 */
+function fitConversationBudget(conversationText: string, contextWindow: number): string {
+	const windowTokens = contextWindow > 0 ? contextWindow : 128000;
+	const reserveTokens = Math.min(BRANCH_RESERVE_TOKENS, Math.floor(windowTokens / 4));
+	const maxChars = Math.max(4000, Math.floor((windowTokens - reserveTokens) * CHARS_PER_TOKEN_BUDGET));
+	if (conversationText.length <= maxChars) {
+		return conversationText;
+	}
+	const available = Math.max(1000, maxChars - OMITTED_MARKER.length);
+	const headBudget = Math.floor(available * 0.25);
+	const tailBudget = available - headBudget;
+	return conversationText.slice(0, headBudget) + OMITTED_MARKER + conversationText.slice(-tailBudget);
+}
+
+function combineUsage(a: Usage, b: Usage): Usage {
+	return {
+		input: a.input + b.input,
+		output: a.output + b.output,
+		cacheRead: a.cacheRead + b.cacheRead,
+		cacheWrite: a.cacheWrite + b.cacheWrite,
+		totalTokens: a.totalTokens + b.totalTokens,
+		cost: {
+			input: a.cost.input + b.cost.input,
+			output: a.cost.output + b.cost.output,
+			cacheRead: a.cost.cacheRead + b.cost.cacheRead,
+			cacheWrite: a.cost.cacheWrite + b.cost.cacheWrite,
+			total: a.cost.total + b.cost.total,
+		},
+	};
+}
 
 /** 告警状态栏键（取消发生后置为持续可见的标记，由用户清除前一直显示）。 */
 const STATUS_KEY = "keep-secret-compaction";
@@ -135,6 +170,7 @@ export function createMaskedCompactionExtension(options: MaskedCompactionOptions
 	): Promise<string> => {
 		const llmMessages = convertToLlm(structuredClone(messages));
 		await maskMessageTreeAsync(llmMessages, (text) => maskSummaryInput(text, ctx));
+		maskToolCallArgumentKeys(llmMessages, pipeline.scrubResidual);
 		return serializeConversation(llmMessages);
 	};
 
@@ -264,23 +300,64 @@ export function createMaskedCompactionExtension(options: MaskedCompactionOptions
 		pi.on("session_before_compact", async (event, ctx) => {
 			const { preparation, customInstructions, signal } = event;
 			const model = ctx.model;
-			if (!model) return; // pi 在发钩子前已校验模型；防御性放行默认路径
-			const messages = [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages];
+			if (!model) return { cancel: true }; // 防御性取消，绝不放行未掩码默认路径
 			try {
-				const promptText = buildCompactionPrompt({
-					conversationText: await maskedConversationText(messages, ctx),
-					previousSummary:
-						preparation.previousSummary !== undefined
-							? await maskSummaryInput(preparation.previousSummary, ctx)
-							: undefined,
-					customInstructions:
-						customInstructions !== undefined
-							? await maskSummaryInput(customInstructions, ctx)
-							: undefined,
-				});
-				const { text, usage } = await requestSummaryWithRetry(ctx, model, promptText, signal);
+				const maskedCustomInstructions =
+					customInstructions !== undefined
+						? await maskSummaryInput(customInstructions, ctx)
+						: undefined;
+				const maskedPreviousSummary =
+					preparation.previousSummary !== undefined
+						? await maskSummaryInput(preparation.previousSummary, ctx)
+						: undefined;
+
+				let rawSummary: string;
+				let usage: Usage;
+				if (preparation.isSplitTurn && preparation.turnPrefixMessages.length > 0) {
+					let historyText = maskedPreviousSummary ?? "No prior history.";
+					let historyUsage: Usage | undefined;
+					if (preparation.messagesToSummarize.length > 0) {
+						const historyConv = fitConversationBudget(
+							await maskedConversationText(preparation.messagesToSummarize, ctx),
+							model.contextWindow,
+						);
+						const historyPrompt = buildCompactionPrompt({
+							conversationText: historyConv,
+							previousSummary: maskedPreviousSummary,
+							customInstructions: maskedCustomInstructions,
+						});
+						const historyResult = await requestSummaryWithRetry(ctx, model, historyPrompt, signal);
+						historyText = historyResult.text;
+						historyUsage = historyResult.usage;
+					}
+					const prefixConv = fitConversationBudget(
+						await maskedConversationText(preparation.turnPrefixMessages, ctx),
+						model.contextWindow,
+					);
+					const prefixPrompt = buildTurnPrefixPrompt({
+						conversationText: prefixConv,
+						customInstructions: maskedCustomInstructions,
+					});
+					const prefixResult = await requestSummaryWithRetry(ctx, model, prefixPrompt, signal);
+					rawSummary = `${historyText}\n\n---\n\n**Turn Context (split turn):**\n\n${prefixResult.text}`;
+					usage = historyUsage ? combineUsage(historyUsage, prefixResult.usage) : prefixResult.usage;
+				} else {
+					const messages = [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages];
+					const conversationText = fitConversationBudget(
+						await maskedConversationText(messages, ctx),
+						model.contextWindow,
+					);
+					const promptText = buildCompactionPrompt({
+						conversationText,
+						previousSummary: maskedPreviousSummary,
+						customInstructions: maskedCustomInstructions,
+					});
+					const result = await requestSummaryWithRetry(ctx, model, promptText, signal);
+					rawSummary = result.text;
+					usage = result.usage;
+				}
 				const compaction: CompactionResult = {
-					summary: pipeline.unmaskText(text),
+					summary: pipeline.unmaskText(rawSummary),
 					firstKeptEntryId: preparation.firstKeptEntryId,
 					tokensBefore: preparation.tokensBefore,
 					usage,
@@ -298,13 +375,17 @@ export function createMaskedCompactionExtension(options: MaskedCompactionOptions
 			const { preparation, signal } = event;
 			if (!preparation.userWantsSummary) return; // 不要求摘要：正常树导航
 			const model = ctx.model;
-			if (!model) return;
+			if (!model) return { cancel: true }; // 防御性取消，绝不放行未掩码默认路径
 			try {
 				const tokenBudget = (model.contextWindow || 128000) - BRANCH_RESERVE_TOKENS;
 				const { messages } = prepareBranchEntries(preparation.entriesToSummarize, tokenBudget);
 				if (messages.length === 0) return; // pi 默认路径自行产出「No content to summarize」
+				const conversationText = fitConversationBudget(
+					await maskedConversationText(messages, ctx),
+					model.contextWindow,
+				);
 				const promptText = buildBranchPrompt({
-					conversationText: await maskedConversationText(messages, ctx),
+					conversationText,
 					customInstructions:
 						preparation.customInstructions !== undefined
 							? await maskSummaryInput(preparation.customInstructions, ctx)

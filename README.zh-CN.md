@@ -97,7 +97,7 @@ cp -R pi-keep-secret/{package.json,extension,src} ~/.pi/agent/extensions/pi-keep
 三个组成部分，一个共享注册表：
 
 1. **消息遍历 + 检测器。** 每次出站请求（`context_with_system`）时，扩展遍历完整消息树——用户文本、工具结果、助手历史（文本、思考、工具调用参数）、system prompt 各节、shell 命令输出、压缩与分支摘要——每个文本叶过检测链：judge 先行（配置时；判定需要原文），regex 管线随后（对已签发伪值幂等跳过）。图片与签名字段逐字节原样通过。
-2. **确定性伪值 + 注册表。** 每个检测到的密钥由会话级注册表签发伪值：密钥哈希渲染进检测器模板（`sk-<hash>`、`ghp_<hash>`……），形态得以保留，且同一密钥恒映射到同一伪值。整个会话内一个密钥只保持一种伪值形态，无论哪一层检出。
+2. **会话级确定性伪值 + 注册表。** 每个检测到的密钥由会话级注册表按每会话随机生成的 256-bit 密钥做 `HMAC-SHA256` 派生，并渲染进检测器模板（`sk-<hash>`、`ghp_<hash>`……）。格式得以保留，同一密钥在会话内恒映射为同一伪值（保持提示缓存前缀稳定），跨会话不可关联且无法被离线字典逆推。整个会话内一个密钥只保持一种伪值形态，无论哪一层检出。
 3. **回程还原。** 回程（`message_end`、`tool_call`）时，伪值在会话记录落盘之前、工具执行之前被还原为真值。截断的半个伪值（`max_tokens` 截断）也能还原。
 
 压缩同样被覆盖：`/compact`、阈值压缩、overflow、分支摘要全部走掩码管线（一句话版本：**只要发往模型，就已掩码**）。完整的防护面分析见[威胁模型](docs/threat-model.md)。
@@ -108,10 +108,11 @@ cp -R pi-keep-secret/{package.json,extension,src} ~/.pi/agent/extensions/pi-keep
 
 **不防护：**
 
-- **本地会话文件保留真值——这是设计。** 磁盘上的会话记录保存真实密钥；本地磁盘保护是独立关注点。如果你的威胁模型包含「有人读取 `~/.pi`」，本扩展帮不上忙。
-- **流式期间短暂显示伪值。** 响应流式输出时，终端可能短暂显示伪值文本；消息完成后即还原为真值。
-- **`before_agent_start` 强制 system prompt 绕过掩码。** 其他扩展若强制注入含密钥的 system prompt，会绕过掩码钩子（pi-keep-secret 自身不强制 prompt）。
-- **`judge.onMissing: "regex_only"` 存在缺口。** 配置了 judge 但 classifier 模型缺失时，默认 fail closed（未验证候选掩码）。显式 `regex_only` 选项降级为仅 regex 层——该模式下，regex 看不见的低熵密钥仍会出站，可见、且出自你的知情选择。
+- **本地会话文件按设计保留真值。** 磁盘上的会话记录保存真实密钥；本地磁盘保护是独立关注点。如果你的威胁模型包含「有人读取 `~/.pi`」，本扩展不覆盖此场景。
+- **流式期间短暂显示伪值。** 响应流式输出时，终端会短暂显示伪值文本；消息完成后还原为真值。
+- **强制 system prompt 的末道兜底边界。** 扩展在 `before_provider_request` 执行末道同步清扫，拦截 `before_agent_start` 强制 prompt 与后置 `context_with_system` 扩展注入的正则格式密钥及会话内已确认密钥；但仅在强制 prompt 中首次出现的低熵密码不经过异步 judge 层。
+- **带外模型调用、图片、编码态凭据与工具外带。** 其他扩展直接调用 `ctx.modelRegistry.*`、图片截图（`ImageContent`）、Base64/十六进制编码凭据，以及工具在入站还原后受提示词注入引导发起的外部传输，均在出站掩码边界之外，建议与工具审批和网络出站控制扩展配合使用。
+- **`judge.onMissing: "regex_only"` 存在缺口。** 配置了 judge 但 classifier 模型缺失时，默认 fail closed（未验证候选掩码）。显式选择 `regex_only` 会降级为仅 regex 层，该模式下 regex 不可见的低熵密钥仍会出站。
 
 完整框架——资产、攻击者、覆盖面、信任边界——见 [docs/threat-model.md](docs/threat-model.md)。
 
@@ -141,15 +142,15 @@ cp -R pi-keep-secret/{package.json,extension,src} ~/.pi/agent/extensions/pi-keep
 
 | 键 | 类型 | 默认 | 含义 |
 |---|---|---|---|
-| `detectors` | 数组 | — | 自定义 regex 检测器：`name`、`pattern`、`redactTemplate`（默认 `{hash}`；可多次出现保持形状，如 JWT 的 `"eyJ{hash}.{hash}.{hash}"`）。空列表非法（等于静默关闭全部检测）。 |
+| `detectors` | 数组 | — | 自定义 regex 检测器：`name`、`pattern`、`redactTemplate`（默认 `{hash}`，显式提供时必须包含 `{hash}`；可多次出现保持形状，如 JWT 的 `"eyJ{hash}.{hash}.{hash}"`）。空列表非法（等于静默关闭全部检测）。 |
 | `detectorsMode` | `"replace" \| "merge"` | `"replace"` | `replace`：你的 `detectors` 整体替换内置集。`merge`：内置集 + 用户项合并，同名项原位覆盖内置（微调 pattern 或模板），新名追加在后。 |
-| `hashLength` | 整数 1–52 | `12` | 伪值哈希段长度（SHA-256 的 base32）。 |
+| `hashLength` | 整数 8–52 | `12` | 伪值哈希段长度（会话级随机密钥 HMAC-SHA256 的 base32）。 |
 | `cleanCache` | 对象 | `20000` / 24h | 干净文本缓存的 `{ limit, ttlMs }` 调参，使每轮成本只随*新增*消息增长。 |
-| `judge` | 对象 | — | [judge](#judge-配置) 段；缺省即仅 regex 层。全部键见下文。 |
+| `judge` | 对象 | — | [judge](#judge-配置) 段；缺省即仅 regex 层；`maxChars` 须为 ≥ 256 的整数。全部键见下文。 |
 
-内置检测器：`openai-key`（`sk-…`，排除 `sk-ant-`）、`github-pat`（`ghp_…`）、`aws-access-key-id`（`AKIA…`）、`google-api-key`（`AIza…`）、`slack-bot-token`（`xoxb-…`）、`pem-private-key`（多行 PEM 块）、`jwt`（三段 base64url）。
+内置检测器（18 项）：`openai-key`（`sk-…`，排除 `sk-ant-`）、`anthropic-key`（`sk-ant-…`）、`github-pat`（`ghp_…`）、`github-token`（`github_pat_…` / `gh[ousr]_…`）、`aws-access-key-id`（`AKIA…`）、`aws-temp-access-key-id`（`ASIA…`）、`google-api-key`（`AIza…`）、`slack-bot-token`（`xoxb-…`）、`slack-token`（`xox[par]-…` / `xapp-…`）、`stripe-key`（`sk_live_…` / `rk_live_…`）、`gitlab-pat`（`glpat-…`）、`npm-token`（`npm_…`）、`pypi-token`（`pypi-…`）、`huggingface-token`（`hf_…`）、`pem-private-key`（多行 PEM 块）、`pgp-private-key`（PGP 私钥块）、`jwt`（三段 base64url）、`uri-basic-auth`（`scheme://user:password@host` 密码段）。
 
-非法配置 → 内置默认集 + 可见错误（TUI 通知、`/keep-secret` 状态面）。检测器集变更经 `/keep-secret reload` 热应用；`hashLength`、`cleanCache`、`judge` 变更仅新会话生效——且不再重置会话的 clean cache 统计（仅检测器集实质变更才清空）。
+非法配置回退内置默认集并在 `session_start` 即时上报错误（同时在 `/keep-secret` 状态面可见）；若损坏配置原含 `judge` 段，会保持 `fail_closed` 兜底而不会静默退回纯 regex。检测器集变更经 `/keep-secret reload` 热应用；`hashLength`、`cleanCache`、`judge` 变更仅新会话生效且不清空 clean cache 统计。
 
 ## Judge 配置
 
@@ -253,10 +254,10 @@ LiteLLM 网关的同一后端同时提供两条路由；provider 的 `baseUrl` �
 pi-keep-secret · status
 ────────────────────────────────────────────────────────────────────────
 Config
-  detectors     7 · mode replace
+  detectors     18 · mode replace
   source        built-in defaults (no config file at ~/.pi/agent/…/config.json)
-  names         openai-key, github-pat, aws-access-key-id, google-api-key,
-                slack-bot-token, pem-private-key, jwt
+  names         openai-key, anthropic-key, github-pat, github-token,
+                aws-access-key-id, aws-temp-access-key-id, …
 Session
   placeholders  1 placeholder issued
   clean cache   34 entries · hit rate 71% (85 hits / 119 scans)
@@ -305,7 +306,7 @@ judge 的 gate 与候选问题携带的是含候选的文本——真实的 secr
 可以，且互补：网关层检查的是已经离开你机器的流量；pi-keep-secret 在源头、任何请求构建之前掩码。前置的网关看到的是伪值（或无可捕获）。
 
 **密钥还可能泄漏吗？**
-在防护范围内——出站模型请求——没有任何路径外发真值，故障场景同样（judge 不可用 ⇒ fail closed；摘要调用失败 ⇒ 取消本次压缩，绝不回退不掩码的路径）。范围之外见[威胁模型与限制](#威胁模型与限制)：本地会话记录按设计保留真值、流式短暂显示伪值、其他扩展的强制 system prompt 绕过钩子、显式 `regex_only` 降级是唯一的知情缺口。
+在防护范围内——出站模型请求——所有路径均执行掩码，包含故障场景（judge 出错、缺 gate 应答或插件抛错均走 fail closed；出站钩子未预期异常走本地紧急 fail closed 兜底；摘要调用失败取消本次压缩，绝不回退不掩码的路径；`before_provider_request` 执行末道残余清扫）。范围之外见[威胁模型与限制](#威胁模型与限制)：本地会话记录按设计保留真值、流式短暂显示伪值、带外 `modelRegistry` 调用 / 图片 / 编码态凭据 / 工具层外带不在本扩展覆盖边界内，显式 `regex_only` 降级是知情缺口。
 
 ## 安全
 

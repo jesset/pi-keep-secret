@@ -81,6 +81,10 @@ describe("折行（wrapVisible）", () => {
 	test("空串返回一个空行（调用方无需特判）", () => {
 		expect(wrapVisible("", 10)).toEqual([""]);
 	});
+
+	test("width=1 遇到 2 列宽 CJK 字符时逐字切分且不死循环", () => {
+		expect(wrapVisible("检测", 1)).toEqual(["检", "测"]);
+	});
 });
 
 describe("formatReport：标题 + 分隔线 + 分组键值表", () => {

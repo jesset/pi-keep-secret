@@ -1,18 +1,20 @@
 import type { Span } from "./span";
 
-/** 超长连续无空白段阈值:≥2048 视为编码载荷(base64 等)。 */
-const LONG_RUN_MIN = 2048;
+/**
+ * 超长连续编码载荷段：≥2048 的纯 Base64/Base64URL/十六进制字符段（可选尾部 padding）。
+ * 排除 JSON/结构化分隔符（" { } : , . ? & 中段 = 等），避免压缩 JSON、超长 JWT、
+ * 查询串或单行日志中的真实密钥被误豁免。
+ */
+const LONG_ENCODED_RUN_RE = /[A-Za-z0-9+/_-]{2048,}={0,2}/g;
 
 /**
- * 长连续段豁免:完全落在 ≥2048 无空白连续段内的命中被丢弃——对其内嵌
- * 替换必破坏数据(base64 里出现 AIza/sk- 模式的概率高,语料实测曾致图片
- * 损坏)。豁免的是「连续段」而非长文本:几万字符的正常文本(有空格/换行)
- * 全量扫描;PEM 私钥(多行)与 JWT(通常 <2048)不受影响。
- * 语义对齐参考实现 _filter_spans_in_long_runs。
+ * 长编码段豁免：完全落在 ≥2048 连续编码字符段内的命中被丢弃——对其内嵌
+ * 替换会破坏内联 Base64/二进制数据（如内联图片中偶现 AIza/sk- 子串）。
+ * 压缩 JSON、超长 JWT（含 `.`）、查询串与多行 PEM 私钥均不受影响。
  */
 export function exemptLongRuns(text: string, spans: Span[]): Span[] {
 	const longRuns: Array<[number, number]> = [];
-	for (const m of text.matchAll(/\S{2048,}/g)) {
+	for (const m of text.matchAll(LONG_ENCODED_RUN_RE)) {
 		const start = m.index ?? 0;
 		longRuns.push([start, start + m[0].length]);
 	}

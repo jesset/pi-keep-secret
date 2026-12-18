@@ -929,28 +929,67 @@ collected in one place (the user-facing version lives in the README's
    values by design (local-disk protection is a separate concern, out of
    spec); only outbound requests are always placeholders (since T2,
    anchored by each ticket).
-5. **`before_agent_start` forced systemPrompt bypasses masking**: pi
-   projects a forced systemPrompt after the context hook, not through
-   `context_with_system` masking; this extension itself forces no prompt
-   and is unaffected, but another extension writing secrets into a forced
-   prompt is a leak path (found in T2, out of spec).
-6. **Input preflight uses the fixed built-in default set**: the
-   non-blocking warning for submitted prompts quick-scans with the
-   built-in default regex set (a fixed advisory layer independent of
-   config; masking enforcement always uses the current config) (T7).
+5. **`before_agent_start` forced systemPrompt (mitigated by `before_provider_request` last-mile scrub)**: pi
+   projects a forced systemPrompt after `context_with_system`. Since the
+   P2 hardening pass, a synchronous `before_provider_request` handler
+   scrubs regex-detectable secrets and already-confirmed session secrets
+   in the final serialized payload (exempting `tools`, image `data`, and
+   signature fields); only novel low-entropy secrets introduced solely in
+   a forced prompt stay outside the async judge layer.
+6. **Input preflight tracks the active configured regex set**: the
+   non-blocking `input` preflight scans submitted prompts using the
+   currently active `loader.get().detectors` (compiled and cached on
+   change), staying in sync with custom configs and `/keep-secret reload`.
 7. **Masked compaction skips compaction on failure**: the summary call
-   retries (2 retries, short backoff); retries exhausted → this compaction
-   is cancelled with a warning (the session continues un-compacted, the
-   context keeps growing, the user can retry `/compact` later). This is
-   the zero-leak trade-off — there is no fallback to pi's default
-   compaction (the default path does not mask; falling back would leak)
-   (T6, spec story 24).
+   retries (2 retries, short backoff) and applies a context-window budget
+   cap to avoid overflow-compaction deadlocks; retries exhausted → this
+   compaction is cancelled with a warning (the session continues
+   un-compacted, the user can retry `/compact` later). There is no
+   fallback to pi's unmasked default compaction (T6, spec story 24).
 8. **Judge truncation guardrail**: candidates beyond
    `batchSize × maxBatches` are truncated keeping the longest; dropped
    candidates are masked as unverified (zero unverified egress; the
    truncation counter feeds `/keep-secret` status) — the cost is
    conservative masking under pathological large blocks (short low-entropy
    strings may be masked alongside) (T5, story 19).
+
+## Security hardening (P0–P2)
+
+- **P0 (leak and fail-open fixes)**: `Candidate.occurrences` tracks every
+  occurrence of a deduplicated candidate value so judge hits and
+  `fail_closed` mask all repeated occurrences; missing or non-finite gate
+  answers fail closed instead of short-circuiting clean; `exemptLongRuns`
+  narrows to pure encoded runs `[A-Za-z0-9+/_-]{2048,}={0,2}` so minified
+  JSON and long JWTs are no longer exempted; `safeClassify`, `WeakSet`
+  cycle guards, and top-level `context_with_system` emergency fail-closed
+  catch prevent pi's fail-open `ExtensionRunner.emitContext` from shipping
+  plaintext on unexpected exceptions.
+- **P1 (restoration, detectors, registry isolation, config boundaries)**:
+  `unmaskText` uses longest-first single-pass matching plus per-placeholder
+  `minPrefixLengths` so colliding `"x"` suffixes never mis-restore and
+  static prefixes (such as PEM `BEGIN` headers) never inject real keys;
+  built-in defaults expand from 7 to 18 detectors (adding `anthropic-key`,
+  `github-token`, `aws-temp-access-key-id`, `slack-token`, `stripe-key`,
+  `gitlab-pat`, `npm-token`, `pypi-token`, `huggingface-token`,
+  `pgp-private-key`, `uri-basic-auth`) and `extractCandidates` covers URI
+  Basic Auth, `#fragment` params, symbol-prefixed/`^` passwords, and
+  `.env` assignments; `PlaceholderRegistry` splits `confirmed` and
+  `ephemeral` LRU pools so `fail_closed` floods never evict real secrets;
+  config validation enforces `hashLength` 8..52, `{hash}` in
+  `redactTemplate`, `judge.maxChars >= 256`, early `session_start` error
+  reporting, and fail-closed judge protection when an invalid config
+  intended to configure `judge`.
+- **P2 (crypto, last-mile scrub, compaction, reliability)**:
+  `PlaceholderRegistry` defaults to per-session random 256-bit
+  `HMAC-SHA256` (`hmacKey: null` opts into unkeyed SHA-256);
+  `before_provider_request` performs synchronous residual scrubbing;
+  masked compaction enforces context-window budgeting and `isSplitTurn`
+  prefix summarization inside full `try/catch`; `toolCall.arguments`
+  object keys are masked and restored; `/keep-secret test` evaluates
+  `modelMissing` after lazy resolution; `input` preflight tracks live
+  detectors; `pipeline.mask` deduplicates concurrent identical uncached
+  leaves; `applyDetectors` compiles atomically; `wrapVisible` guards
+  against `width=1` CJK infinite loops.
 
 ## Conventions
 

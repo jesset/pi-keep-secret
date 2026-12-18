@@ -134,6 +134,13 @@ export function wrapVisible(text: string, width: number): string[] {
 					used += w;
 					cut += char.length;
 				}
+				// 单字符宽度已超预算（如 width=1 遇 2 列 CJK 字符）：至少消费一个码点，避免死循环
+				if (cut === 0) {
+					for (const char of rest) {
+						cut = char.length;
+						break;
+					}
+				}
 				const head = rest.slice(0, cut);
 				const breakAt = Math.max(head.lastIndexOf("/"), head.lastIndexOf("-"));
 				if (breakAt > 0) {

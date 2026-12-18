@@ -23,7 +23,7 @@ import { createConfiguredMaskingExtension, CONFIG_PATH_ENV } from "../src/config
 import type { MaskedCompactionStatus } from "../src/compaction/index.ts";
 import { createKeepSecretCommandsExtension } from "../src/commands/index.ts";
 import type { JudgeLayerOutcome, JudgeStatus, JudgeTextMasker, JudgeWire } from "../src/judge/index.ts";
-import { createMaskingPipeline } from "../src/masking/index.ts";
+import { createMaskingPipeline, DEFAULT_DETECTOR_SPECS } from "../src/masking/index.ts";
 import { createHarnessSession, requestText } from "../src/harness/fake-session.ts";
 import { emptyJudgeStatus, recordingContext, registerExtension } from "./helpers.ts";
 
@@ -91,6 +91,21 @@ describe("T7 input 预检通知（默认 regex 集快扫，非阻塞）", () => 
 			h.dispose();
 		}
 	});
+
+	test("提交含自定义配置密钥的 prompt → input 预检跟随当前生效配置（而非硬编码默认集）", () => {
+		const { commands } = makeCommands(
+			JSON.stringify({
+				detectors: [
+					{ name: "corp-api-key", pattern: "corp-[A-Za-z0-9]{20,}", redactTemplate: "corp-{hash}" },
+				],
+			}),
+		);
+		const { inputHandler } = registerExtension(commands);
+		const { ctx, notifications } = recordingContext();
+		inputHandler!({ type: "input", text: "key is corp-1234567890abcdefghij" }, ctx);
+		expect(notifications).toHaveLength(1);
+		expect(notifications[0].message).toContain("corp-api-key");
+	});
 });
 
 /** 直调命令 handler 并取全部 notify 文本。 */
@@ -139,7 +154,9 @@ describe("T7 /keep-secret 状态面板", () => {
 			// 检测器配置摘要：来源（默认集）、条数（内置默认集 7 个）、名列表
 			expect(status1).toContain("pi-keep-secret");
 			expect(status1).toContain("built-in defaults (no config file at");
-			expect(status1).toMatch(/detectors\s+7 · mode replace/);
+			expect(status1).toMatch(
+				new RegExp(`detectors\\s+${DEFAULT_DETECTOR_SPECS.length} · mode replace`),
+			);
 			expect(status1).toContain("openai-key");
 			// 注册表条目数：1 个不同 secret → 1 条
 			expect(status1).toMatch(/placeholders\s+1 placeholder issued/);
@@ -199,7 +216,9 @@ describe("T7 /keep-secret 状态面板", () => {
 			).commands,
 			"",
 		);
-		expect(mergeText).toMatch(/detectors\s+8 · mode merge/);
+		expect(mergeText).toMatch(
+			new RegExp(`detectors\\s+${DEFAULT_DETECTOR_SPECS.length + 1} · mode merge`),
+		);
 		expect(mergeText).toContain("corp-api-key");
 	});
 
@@ -329,6 +348,29 @@ describe("T7 /keep-secret test 合成样本自测", () => {
 			expect(text).toMatch(/✓ 4\/4 passed/);
 			expect(text).toContain("fail_closed is active");
 			expect(text).toContain("judge.onMissing=\"regex_only\"");
+		});
+
+		test("新会话首次运行 /keep-secret test（惰性解析发现模型缺失）：首次即按 fail_closed 判 4/4 通过", async () => {
+			const made = makeCommands();
+			const pipeline = createMaskingPipeline({
+				judge: {
+					config: { provider: "missing-provider", modelId: "missing-model" },
+					resolveModel: () => undefined,
+				},
+			});
+			expect(pipeline.judgeInfo()!.modelMissing).toBe(false);
+			const commands = createKeepSecretCommandsExtension({
+				loader: made.loader,
+				pipeline,
+				compaction: made.compaction,
+			});
+			const { commandHandler } = registerExtension(commands);
+			const { ctx, notifications } = recordingContext();
+			await commandHandler!("test", ctx);
+			const report = notifications.at(-1)!;
+			expect(report.type).toBe("info");
+			expect(report.message).toMatch(/✓ 4\/4 passed/);
+			expect(report.message).toContain("fail_closed is active");
 		});
 
 		test("judge 启用但降级（模型不可用）：假密码未被掩码，如实报未通过（warning，降级可见）", async () => {

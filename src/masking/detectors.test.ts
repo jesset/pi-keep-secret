@@ -87,4 +87,81 @@ describe("内置默认检测器集（T4 补 PEM/JWT）", () => {
 		expect(twoSegment.detectors).toEqual([]);
 		expect(twoSegment.text).toContain("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0");
 	});
+
+	test("覆盖 Anthropic、GitHub 细粒度/OAuth、AWS 临时凭证、Slack 其他 Token、Stripe/GitLab/npm/PyPI/HF、PGP 私钥与 URI Basic Auth", () => {
+		// 运行期拼接合成样本，避免静态字面量触发 GitHub Push Protection
+		const join = (...parts: string[]) => parts.join("");
+		const samples: Array<{ name: string; secret: string; text: string }> = [
+			{
+				name: "anthropic-key",
+				secret: join("sk-ant-", "api03-abcdefghijklmnopqrstuvwx0123456789"),
+				text: `ANTHROPIC_API_KEY=${join("sk-ant-", "api03-abcdefghijklmnopqrstuvwx0123456789")}`,
+			},
+			{
+				name: "github-token",
+				secret: join("github_pat_", "11AAAAAA0123456789abcdef_XYZ0123456789"),
+				text: `token ${join("github_pat_", "11AAAAAA0123456789abcdef_XYZ0123456789")} ok`,
+			},
+			{
+				name: "github-token",
+				secret: join("gho_", "1234567890abcdefghijklmnopqrstuvwxyz"),
+				text: `oauth ${join("gho_", "1234567890abcdefghijklmnopqrstuvwxyz")} ok`,
+			},
+			{
+				name: "aws-temp-access-key-id",
+				secret: join("ASIA", "IOSFODNN7EXAMPLE"),
+				text: `AWS_ACCESS_KEY_ID=${join("ASIA", "IOSFODNN7EXAMPLE")}`,
+			},
+			{
+				name: "slack-token",
+				secret: join("xoxp-", "1234567890-abcdef123456"),
+				text: `slack ${join("xoxp-", "1234567890-abcdef123456")}`,
+			},
+			{
+				name: "stripe-key",
+				secret: join("sk_", "live_", "51H7xYz1234567890abcdefg"),
+				text: `stripe ${join("sk_", "live_", "51H7xYz1234567890abcdefg")}`,
+			},
+			{
+				name: "gitlab-pat",
+				secret: join("glpat-", "abcdefghijklmnopqrstuv"),
+				text: `gitlab ${join("glpat-", "abcdefghijklmnopqrstuv")}`,
+			},
+			{
+				name: "npm-token",
+				secret: join("npm_", "1234567890abcdefghijklmnopqrstuvwxyz"),
+				text: `npm //registry.npmjs.org/:_authToken=${join("npm_", "1234567890abcdefghijklmnopqrstuvwxyz")}`,
+			},
+			{
+				name: "pypi-token",
+				secret: join("pypi-", "AbCdEf0123456789".repeat(4)),
+				text: `pypi ${join("pypi-", "AbCdEf0123456789".repeat(4))}`,
+			},
+			{
+				name: "huggingface-token",
+				secret: join("hf_", "abcdefghijklmnopqrstuvwxyz1234"),
+				text: `hf ${join("hf_", "abcdefghijklmnopqrstuvwxyz1234")}`,
+			},
+			{
+				name: "pgp-private-key",
+				secret: join("-----BEGIN PGP ", "PRIVATE KEY BLOCK-----\nlQOYBF...\n-----END PGP ", "PRIVATE KEY BLOCK-----"),
+				text: join("-----BEGIN PGP ", "PRIVATE KEY BLOCK-----\nlQOYBF...\n-----END PGP ", "PRIVATE KEY BLOCK-----"),
+			},
+			{
+				name: "uri-basic-auth",
+				secret: "SuperSecretDbPass99",
+				text: "postgres://admin:SuperSecretDbPass99@db.internal:5432/prod",
+			},
+		];
+		for (const sample of samples) {
+			const { text, detectors } = maskDefaults(sample.text);
+			expect(text).not.toContain(sample.secret);
+			expect(detectors).toContain(sample.name);
+		}
+		// 负例：普通带端口和邮箱查询参数的 URL 不误触发 uri-basic-auth
+		const cleanUrl = "https://example.com:8080/api?email=user@example.com";
+		const clean = maskDefaults(cleanUrl);
+		expect(clean.detectors).toEqual([]);
+		expect(clean.text).toBe(cleanUrl);
+	});
 });

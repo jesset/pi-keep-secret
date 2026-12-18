@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 
 /** RFC 4648 base32 字母表(大写,与 Python base64.b32encode 一致)。 */
 const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
@@ -23,16 +23,20 @@ function base32Encode(bytes: Uint8Array): string {
 }
 
 /**
- * 伪值生成:template.replaceAll("{hash}", base32(sha256(secret)).slice(0, hashLength))。
- * {hash} 可多次出现(如 JWT 三段模板 "eyJ{hash}.{hash}.{hash}"),各处均替换
- * 为同一哈希段(参考实现 redact_template "可多次出现保持形状" 语义)。
- *
- * 一致性哈希——伪值只由 (secret, template, hashLength) 决定,同一 secret 跨轮、
- * 跨消息恒得同一伪值:provider 每轮重收相同掩码文本,prompt-cache 前缀与
- * provider 侧签名才可能保持一致(规格 #1 Implementation Decisions)。
- * hashLength 默认 12(LiteLLM 生产配 20)。
+ * 伪值生成：
+ * - 提供 `hmacKey` 时使用 HMAC-SHA256(hmacKey, secret)，在保持会话内确定性与
+ *   Prompt Cache 前缀一致性的同时，防止低熵密码的离线字典逆推与跨会话关联；
+ * - 未提供 `hmacKey` 时使用无密钥 SHA-256（纯函数引擎向后兼容与确定性基线）。
  */
-export function makePlaceholder(secret: string, template = "{hash}", hashLength = 12): string {
-	const digest = createHash("sha256").update(secret, "utf8").digest();
+export function makePlaceholder(
+	secret: string,
+	template = "{hash}",
+	hashLength = 12,
+	hmacKey?: Uint8Array | string,
+): string {
+	const digest =
+		hmacKey !== undefined
+			? createHmac("sha256", hmacKey).update(secret, "utf8").digest()
+			: createHash("sha256").update(secret, "utf8").digest();
 	return template.replaceAll("{hash}", base32Encode(digest).slice(0, hashLength));
 }

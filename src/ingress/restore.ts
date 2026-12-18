@@ -12,41 +12,75 @@
  * （幂等：unmaskText 对不含伪值的文本原样返回，此处逐叶比对跳过）。
  */
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { unmaskText } from "../engine/index.ts";
+import { unmaskText, type UnmaskOptions } from "../engine/index.ts";
 
 /** AgentMessage 的 assistant 成员（message_end 还原目标）。 */
 export type AssistantMessage = Extract<AgentMessage, { role: "assistant" }>;
 
-/** 深遍历 JSON 值的字符串叶并原位还原（数组/嵌套对象全下钻）；返回是否有改动。 */
-export function restoreJsonStringsInPlace(value: unknown, tokens: Map<string, string>): boolean {
+/** 深遍历 JSON 值的字符串叶并原位还原（数组/嵌套对象全下钻，WeakSet 防环）；返回是否有改动。 */
+export function restoreJsonStringsInPlace(
+	value: unknown,
+	tokens: Map<string, string>,
+	options?: UnmaskOptions,
+	visited = new WeakSet<object>(),
+): boolean {
+	if (value === null || typeof value !== "object") {
+		return false;
+	}
+	if (visited.has(value)) {
+		return false;
+	}
+	visited.add(value);
 	let changed = false;
 	if (Array.isArray(value)) {
 		for (let i = 0; i < value.length; i++) {
 			const item = value[i];
 			if (typeof item === "string") {
-				const text = unmaskText(item, tokens);
+				const text = unmaskText(item, tokens, options);
 				if (text !== item) {
 					value[i] = text;
 					changed = true;
 				}
-			} else if (restoreJsonStringsInPlace(item, tokens)) {
+			} else if (restoreJsonStringsInPlace(item, tokens, options, visited)) {
 				changed = true;
 			}
 		}
 		return changed;
 	}
-	if (value && typeof value === "object") {
-		const record = value as Record<string, unknown>;
-		for (const key of Object.keys(record)) {
-			const item = record[key];
-			if (typeof item === "string") {
-				const text = unmaskText(item, tokens);
-				if (text !== item) {
-					record[key] = text;
-					changed = true;
-				}
-			} else if (restoreJsonStringsInPlace(item, tokens)) {
+	const record = value as Record<string, unknown>;
+	const keys = Object.keys(record);
+	let keyRenamed = false;
+	const entries: Array<[string, unknown]> = [];
+	for (const key of keys) {
+		const item = record[key];
+		let nextItem = item;
+		if (typeof item === "string") {
+			const text = unmaskText(item, tokens, options);
+			if (text !== item) {
+				nextItem = text;
 				changed = true;
+			}
+		} else if (restoreJsonStringsInPlace(item, tokens, options, visited)) {
+			changed = true;
+		}
+		const nextKey = unmaskText(key, tokens, options);
+		if (nextKey !== key) {
+			keyRenamed = true;
+			changed = true;
+		}
+		entries.push([nextKey, nextItem]);
+	}
+	if (keyRenamed) {
+		for (const key of keys) {
+			delete record[key];
+		}
+		for (const [nextKey, nextItem] of entries) {
+			record[nextKey] = nextItem;
+		}
+	} else {
+		for (const [key, nextItem] of entries) {
+			if (record[key] !== nextItem) {
+				record[key] = nextItem;
 			}
 		}
 	}
@@ -61,6 +95,7 @@ export function restoreJsonStringsInPlace(value: unknown, tokens: Map<string, st
 export function restoreAssistantMessageInPlace(
 	message: AssistantMessage,
 	tokens: Map<string, string>,
+	options?: UnmaskOptions,
 ): boolean {
 	if (tokens.size === 0) {
 		return false;
@@ -68,19 +103,19 @@ export function restoreAssistantMessageInPlace(
 	let changed = false;
 	for (const block of message.content) {
 		if (block.type === "text") {
-			const text = unmaskText(block.text, tokens);
+			const text = unmaskText(block.text, tokens, options);
 			if (text !== block.text) {
 				block.text = text;
 				changed = true;
 			}
 		} else if (block.type === "thinking") {
-			const thinking = unmaskText(block.thinking, tokens);
+			const thinking = unmaskText(block.thinking, tokens, options);
 			if (thinking !== block.thinking) {
 				block.thinking = thinking;
 				changed = true;
 			}
 		} else if (block.type === "toolCall") {
-			if (restoreJsonStringsInPlace(block.arguments, tokens)) {
+			if (restoreJsonStringsInPlace(block.arguments, tokens, options)) {
 				changed = true;
 			}
 		}

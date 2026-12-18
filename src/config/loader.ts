@@ -142,6 +142,8 @@ export interface ResolvedConfig {
 	cleanCache?: CleanCacheConfig;
 	/** judge 配置段；未配置为 undefined（仅 regex 检测层）。 */
 	judge?: JudgeConfig;
+	/** 磁盘配置是否尝试配置 judge（损坏配置防静默降级用：即使校验失败回退，仍保留 fail_closed 兜底）。 */
+	judgeIntended?: boolean;
 	/** 加载/校验错误（空 = 配置有效或文件不存在）。 */
 	errors: string[];
 }
@@ -168,8 +170,12 @@ const JUDGE_KEYS = new Set([
 	"onMissing",
 	"api",
 ]);
+/** 最小哈希段长度（8 位 base32 = 40 bits，防碰撞风暴与极短伪值误还原）。 */
+const MIN_HASH_LENGTH = 8;
 /** base32(sha256) 无 padding 共 52 字符，哈希段长度上限由此决定。 */
 const MAX_HASH_LENGTH = 52;
+/** judge 分块最小字符上限（保证重叠区 ≥ 64 字符且不因过小分块引发调用风暴）。 */
+const MIN_JUDGE_MAX_CHARS = 256;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -228,11 +234,14 @@ function validateConfig(json: unknown): {
 				}
 				const name = typeof entry.name === "string" ? entry.name : undefined;
 				const pattern = typeof entry.pattern === "string" ? entry.pattern : undefined;
+				const hasTemplate = entry.redactTemplate !== undefined;
 				const template =
 					typeof entry.redactTemplate === "string" ? entry.redactTemplate : undefined;
 				const nameInvalid = name === undefined || name.length === 0;
 				const patternInvalid = pattern === undefined || pattern.length === 0;
-				const templateInvalid = template !== undefined && template.length === 0;
+				const templateInvalid =
+					hasTemplate &&
+					(template === undefined || template.length === 0 || !template.includes("{hash}"));
 				if (nameInvalid) {
 					errors.push(`detectors[${index}]: name must be a non-empty string`);
 				}
@@ -240,7 +249,7 @@ function validateConfig(json: unknown): {
 					errors.push(`detectors[${index}]: pattern must be a non-empty string`);
 				}
 				if (templateInvalid) {
-					errors.push(`detectors[${index}]: redactTemplate must be a non-empty string`);
+					errors.push(`detectors[${index}]: redactTemplate must be a non-empty string containing "{hash}"`);
 				}
 				if (nameInvalid || patternInvalid || templateInvalid) {
 					return; // 该条目已有错，不再编译
@@ -281,10 +290,12 @@ function validateConfig(json: unknown): {
 		if (
 			typeof value !== "number" ||
 			!Number.isInteger(value) ||
-			value < 1 ||
+			value < MIN_HASH_LENGTH ||
 			value > MAX_HASH_LENGTH
 		) {
-			errors.push(`hashLength must be an integer between 1 and ${MAX_HASH_LENGTH} (base32(sha256) length)`);
+			errors.push(
+				`hashLength must be an integer between ${MIN_HASH_LENGTH} and ${MAX_HASH_LENGTH} (base32(sha256) length)`,
+			);
 		} else {
 			hashLength = value;
 		}
@@ -350,7 +361,6 @@ function validateConfig(json: unknown): {
 			const intKeys = [
 				"batchSize",
 				"maxBatches",
-				"maxChars",
 				"minCandidateLength",
 				"concurrency",
 			] as const;
@@ -360,8 +370,20 @@ function validateConfig(json: unknown): {
 					valid = false;
 				}
 			}
-			if (section.redactTemplate !== undefined && (typeof section.redactTemplate !== "string" || section.redactTemplate.length === 0)) {
-				errors.push("judge.redactTemplate must be a non-empty string");
+			if (
+				section.maxChars !== undefined &&
+				(!isPositiveInteger(section.maxChars) || section.maxChars < MIN_JUDGE_MAX_CHARS)
+			) {
+				errors.push(`judge.maxChars must be an integer >= ${MIN_JUDGE_MAX_CHARS}`);
+				valid = false;
+			}
+			if (
+				section.redactTemplate !== undefined &&
+				(typeof section.redactTemplate !== "string" ||
+					section.redactTemplate.length === 0 ||
+					!section.redactTemplate.includes("{hash}"))
+			) {
+				errors.push('judge.redactTemplate must be a non-empty string containing "{hash}"');
 				valid = false;
 			}
 			if (
@@ -452,13 +474,21 @@ function loadFromDisk(path: string): ResolvedConfig {
 			exists: true,
 			detectors: defaultDetectors(),
 			detectorsMode: "replace",
+			judgeIntended: /"judge"\s*:/.test(raw),
 			errors: [`invalid JSON: ${error instanceof Error ? error.message : String(error)}`],
 		};
 	}
 
 	const validated = validateConfig(json);
 	if (validated.errors.length > 0) {
-		return { path, exists: true, detectors: defaultDetectors(), detectorsMode: "replace", errors: validated.errors };
+		return {
+			path,
+			exists: true,
+			detectors: defaultDetectors(),
+			detectorsMode: "replace",
+			judgeIntended: isPlainObject(json) && "judge" in json,
+			errors: validated.errors,
+		};
 	}
 	const detectorsMode = validated.detectorsMode ?? "replace";
 	return {
@@ -469,6 +499,7 @@ function loadFromDisk(path: string): ResolvedConfig {
 		hashLength: validated.hashLength,
 		cleanCache: validated.cleanCache,
 		judge: validated.judge,
+		judgeIntended: validated.judge !== undefined,
 		errors: [],
 	};
 }

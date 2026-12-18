@@ -22,8 +22,12 @@
  * 首行固定为单行标题，正文缩进 2 列。
  */
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { compileRegexDetector, detectRegexSpans, type CompiledRegexDetector } from "../engine/index.ts";
-import { DEFAULT_DETECTOR_SPECS } from "../masking/detectors.ts";
+import {
+	compileRegexDetector,
+	detectRegexSpans,
+	type CompiledRegexDetector,
+	type RegexDetectorSpec,
+} from "../engine/index.ts";
 import type { AnyMaskingPipeline } from "../masking/index.ts";
 import type { ConfigLoader, ReloadChanges } from "../config/index.ts";
 import type { MaskedCompactionStatus } from "../compaction/index.ts";
@@ -48,13 +52,19 @@ export interface KeepSecretCommandsOptions {
 	compaction: MaskedCompactionStatus;
 }
 
-/** 预检快扫检测器集（内置默认集编译态；与配置无关的固定提示层）。 */
-const precheckDetectors: CompiledRegexDetector[] = DEFAULT_DETECTOR_SPECS.map(compileRegexDetector);
-
-/** 提交内容疑似凭据快扫：命中的检测器名集合（空 = 未命中）。 */
-function precheckSuspects(text: string): string[] {
-	const names = new Set(detectRegexSpans(precheckDetectors, text).map((span) => span.detector));
-	return [...names];
+/** 提交内容疑似凭据快扫：按当前生效检测器集（随 reload 更新，按引用缓存编译态）返回命中检测器名。 */
+function createPrecheckScanner(loader: ConfigLoader): (text: string) => string[] {
+	let cachedSpecs: RegexDetectorSpec[] | undefined;
+	let compiled: CompiledRegexDetector[] = [];
+	return (text: string): string[] => {
+		const currentSpecs = loader.get().detectors;
+		if (currentSpecs !== cachedSpecs) {
+			cachedSpecs = currentSpecs;
+			compiled = currentSpecs.map(compileRegexDetector);
+		}
+		const names = new Set(detectRegexSpans(compiled, text).map((span) => span.detector));
+		return [...names];
+	};
 }
 
 /** 配置来源描述：默认集 / 配置文件 / 非法回退（状态面板 Config 分区用）。 */
@@ -213,7 +223,16 @@ async function buildSelfTestReport(
 	options: KeepSecretCommandsOptions,
 	ctx: ExtensionCommandContext,
 ): Promise<{ text: string; allPassed: boolean }> {
-	const judge = options.pipeline.judgeInfo();
+	const pipeline = options.pipeline;
+	// 先运行全部合成样本，再读取 judgeInfo：确保新会话首次惰性模型解析后
+	// 的 modelMissing / degradedTexts 准确反映在期望与说明中
+	const outcomes: Array<{ sample: SelfTestSample; masked: boolean }> = [];
+	for (const sample of SELF_TEST_SAMPLES) {
+		const current =
+			"mask" in pipeline ? await pipeline.mask(sample.text, ctx) : pipeline.maskText(sample.text);
+		outcomes.push({ sample, masked: current !== sample.text });
+	}
+	const judge = pipeline.judgeInfo();
 	const judgeEnabled = judge !== undefined;
 	// 模型缺失 + fail_closed（默认）：未验证候选一律掩码——全部样本期望掩码
 	//（含干净订单号：候选被兜底掩码属预期，而非配置问题）
@@ -221,14 +240,7 @@ async function buildSelfTestReport(
 		judge !== undefined && judge.onMissing === "fail_closed" && judge.modelMissing;
 	const rows: ReportTableRow[] = [];
 	let passed = 0;
-	for (const sample of SELF_TEST_SAMPLES) {
-		// 管线统一出站入口：完整掩码（judge 先判原文、regex 后兜底，伪值幂等
-		// 跳过，Clean Verdict 协议在内）；judge 降级（regex_only）时仅 regex 层
-		// 结果——假密码项如实报未通过
-		const pipeline = options.pipeline;
-		const current =
-			"mask" in pipeline ? await pipeline.mask(sample.text, ctx) : pipeline.maskText(sample.text);
-		const masked = current !== sample.text;
+	for (const { sample, masked } of outcomes) {
 		const expectMasked = failClosedNoModel
 			? true
 			: judgeEnabled
@@ -301,10 +313,10 @@ function buildReloadReport(spec: {
 	return formatReport({ title: "pi-keep-secret · reload", sections });
 }
 
-/** 仅新会话生效的配置段名（reload 分类 → 通知文案；顺序稳定）。 */
+/** 仅新会话生效的配置段名（reload 分类 → 通知文案；顺序稳定。
+ *  detectorsMode 变更通过 changes.detectors 热应用，不列为仅新会话生效）。 */
 function sessionOnlySections(changes: ReloadChanges): string[] {
 	const sections: [boolean, string][] = [
-		[changes.detectorsMode, "detectorsMode"],
 		[changes.hashLength, "hashLength"],
 		[changes.cleanCache, "cleanCache"],
 		[changes.judge, "judge"],
@@ -314,6 +326,7 @@ function sessionOnlySections(changes: ReloadChanges): string[] {
 
 /** 创建 T7 可见性扩展：input 预检通知 + /keep-secret 命令面。 */
 export function createKeepSecretCommandsExtension(options: KeepSecretCommandsOptions) {
+	const precheckSuspects = createPrecheckScanner(options.loader);
 	return (pi: ExtensionAPI): void => {
 		pi.on("input", (event, ctx) => {
 			const suspects = precheckSuspects(event.text);

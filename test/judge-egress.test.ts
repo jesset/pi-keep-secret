@@ -70,6 +70,202 @@ describe("T5 judge 出站扩展（接缝 1）", () => {
 		}
 	});
 
+	test("同一消息中重复出现的低熵密码：judge 命中与缺失模型 fail_closed 均不泄漏第二次出现", async () => {
+		const fake = scriptClassify({
+			gate: () => 0.98,
+			candidate: (value) => (value === PASSWORD ? 0.96 : 0.04),
+		});
+		const activePipeline = createMaskingPipeline({
+			judge: {
+				config: { provider: MODEL_REF.provider, modelId: MODEL_REF.modelId },
+				resolveModel: () => fakeClassifierModel(),
+				classify: (_model, context) => fake.classify(context),
+			},
+		});
+		const h1 = await createHarnessSession({
+			extensionFactories: [createEgressMaskingExtension({ pipeline: activePipeline })],
+		});
+		try {
+			h1.provider.setScript([{ text: "ack" }]);
+			await h1.session.prompt(`主库密码 ${PASSWORD}，备库同样是 ${PASSWORD}`);
+			const out = requestText(h1.provider.requests()[0]);
+			expect(out).not.toContain(PASSWORD);
+			const phs = out.match(/key-[A-Z2-7]{12}/g) ?? [];
+			expect(phs).toHaveLength(2);
+			expect(phs[0]).toBe(phs[1]);
+		} finally {
+			h1.dispose();
+		}
+
+		const missingPipeline = createMaskingPipeline({
+			judge: {
+				config: { provider: "no-such-provider", modelId: "no-such-model" },
+			},
+		});
+		const h2 = await createHarnessSession({
+			extensionFactories: [createEgressMaskingExtension({ pipeline: missingPipeline })],
+		});
+		try {
+			h2.provider.setScript([{ text: "ack" }]);
+			await h2.session.prompt(`主库密码 ${PASSWORD}，备库同样是 ${PASSWORD}`);
+			const out = requestText(h2.provider.requests()[0]);
+			expect(out).not.toContain(PASSWORD);
+		} finally {
+			h2.dispose();
+		}
+	});
+
+	test("gate 返回 stop 但缺失 gate 应答时 fail_closed 且不写干净缓存（恢复后重判）", async () => {
+		let healthy = false;
+		const recovered = scriptClassify({
+			gate: () => 0.98,
+			candidate: (value) => (value === PASSWORD ? 0.96 : 0.04),
+		});
+		const pipeline = createMaskingPipeline({
+			judge: {
+				config: { provider: MODEL_REF.provider, modelId: MODEL_REF.modelId },
+				resolveModel: () => fakeClassifierModel(),
+				classify: (_model, context) => {
+					if (!healthy) {
+						return Promise.resolve({
+							api: "typesafe-system-one",
+							provider: "fake",
+							model: "jev-fake",
+							answers: {},
+							stopReason: "stop",
+							timestamp: Date.now(),
+						});
+					}
+					return recovered.classify(context);
+				},
+			},
+		});
+		const h = await createHarnessSession({
+			extensionFactories: [createEgressMaskingExtension({ pipeline })],
+		});
+		try {
+			h.provider.setScript([{ text: "ack1" }, { text: "ack2" }]);
+			await h.session.prompt(`部署密码 ${PASSWORD}，订单 ${ORDER}`);
+			const firstOut = requestText(h.provider.requests()[0]);
+			expect(firstOut).not.toContain(PASSWORD);
+			expect(firstOut).not.toContain(ORDER);
+			expect(pipeline.judgeInfo()!.status.failClosed).toBeGreaterThan(0);
+
+			// 恢复后发第二轮：首轮文本记了墓碑，不得被 clean cache 短路
+			healthy = true;
+			await h.session.prompt("continue");
+			const secondOut = requestText(h.provider.requests()[1]);
+			expect(secondOut).not.toContain(PASSWORD);
+			expect(secondOut).toContain(ORDER);
+		} finally {
+			h.dispose();
+		}
+	});
+
+	test("插件 classify 抛出异常时不在 context_with_system fail-open，仍掩码出站", async () => {
+		const pipeline = createMaskingPipeline({
+			judge: {
+				config: { provider: MODEL_REF.provider, modelId: MODEL_REF.modelId },
+				resolveModel: () => fakeClassifierModel("custom-plugin-api"),
+				classify: async () => {
+					throw new Error("plugin transport crashed");
+				},
+			},
+		});
+		const h = await createHarnessSession({
+			extensionFactories: [createEgressMaskingExtension({ pipeline })],
+		});
+		try {
+			h.provider.setScript([{ text: "ack" }]);
+			await h.session.prompt(`部署密码 ${PASSWORD} 与密钥 ${OPENAI_KEY}`);
+			const out = requestText(h.provider.requests()[0]);
+			expect(out).not.toContain(PASSWORD);
+			expect(out).not.toContain(OPENAI_KEY);
+			expect(pipeline.judgeInfo()!.status.failClosed).toBeGreaterThan(0);
+		} finally {
+			h.dispose();
+		}
+	});
+
+	test("并发相同未缓存文本叶在途去重：两处并发 mask 同一段文本只发起一次 judge gate 调用", async () => {
+		const fake = scriptClassify({
+			gate: () => 0.02,
+			candidate: () => 0.02,
+			stall: () => new Promise((resolve) => setTimeout(resolve, 15)),
+		});
+		const pipeline = createMaskingPipeline({
+			judge: {
+				config: { provider: MODEL_REF.provider, modelId: MODEL_REF.modelId },
+				resolveModel: () => fakeClassifierModel(),
+				classify: (_model, context) => fake.classify(context),
+			},
+		});
+		const ctx = {
+			hasUI: false,
+			ui: { notify: () => {}, setStatus: () => {} },
+		} as unknown as ExtensionContext;
+		const sameText = "identical concurrent clean text leaf";
+		const [a, b] = await Promise.all([
+			pipeline.mask(sameText, ctx),
+			pipeline.mask(sameText, ctx),
+		]);
+		expect(a).toBe(sameText);
+		expect(b).toBe(sameText);
+		expect(fake.calls).toHaveLength(1);
+	});
+
+	test("judge 故障后恢复时清除 keep-secret-judge 状态栏告警，且海量 fail_closed 不驱逐已确认密钥", async () => {
+		let healthy = false;
+		const statuses: Array<string | undefined> = [];
+		const ctx = {
+			hasUI: true,
+			ui: {
+				notify: () => {},
+				setStatus: (_key: string, text: string | undefined) => {
+					statuses.push(text);
+				},
+			},
+		} as unknown as ExtensionContext;
+
+		const healthyClassify = scriptClassify({ gate: () => 0.01, candidate: () => 0.01 });
+		const pipeline = createMaskingPipeline({
+			registryLimit: 4,
+			judge: {
+				config: { provider: MODEL_REF.provider, modelId: MODEL_REF.modelId },
+				resolveModel: () => fakeClassifierModel(),
+				classify: async (_model, context) => {
+					if (!healthy) {
+						return {
+							api: "typesafe-system-one",
+							provider: "fake",
+							model: "jev-fake",
+							answers: {},
+							stopReason: "error",
+							errorMessage: "temporary outage",
+							timestamp: Date.now(),
+						};
+					}
+					return healthyClassify.classify(context);
+				},
+			},
+		});
+
+		// 先确认一个真实 regex 密钥
+		const realPh = pipeline.registry.issue(OPENAI_KEY, "sk-{hash}", "confirmed");
+		// 故障期间掩码一段含大量 ≥6 字符单词的文本（远超 registryLimit=4）
+		await pipeline.mask(
+			"alpha111 beta2222 gamma333 delta444 epsilon5 zeta6666 theta777 lambda88",
+			ctx,
+		);
+		expect(pipeline.registry.has(realPh)).toBe(true);
+		expect(statuses.some((s) => typeof s === "string" && s.includes("fail_closed"))).toBe(true);
+
+		// 恢复后再次判定健康文本：状态栏应被清除（undefined）
+		healthy = true;
+		await pipeline.mask("clean healthy text", ctx);
+		expect(statuses[statuses.length - 1]).toBeUndefined();
+	});
+
 	test("classifier 模型缺失（默认 fail_closed）：未验证候选一律掩码，regex 层共存，零真值出站", async () => {
 		// 缺省 resolveModel → ctx.modelRegistry.findOfType("classifier", ...)
 		// harness 注册表没有该模型 → 模型缺失路径（spec 故事 19：down

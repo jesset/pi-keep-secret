@@ -6,7 +6,6 @@
  */
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
-import { makePlaceholder } from "../src/engine/index.ts";
 import { createMaskedCompactionExtension, type MaskedCompactionStatus } from "../src/compaction/index.ts";
 /** 摘要调用重试次数（2 次重试 = 最多 3 次尝试；与扩展实现同锚）。 */
 const SUMMARY_RETRIES = 2;
@@ -14,18 +13,24 @@ import {
 	createHarnessSession,
 	requestText,
 	type HarnessSession,
+	type ProviderRequest,
 } from "../src/harness/fake-session.ts";
 import { createEgressMaskingExtension, createMaskingPipeline } from "../src/masking/index.ts";
+import { registerExtension } from "./helpers.ts";
 
 /** 正式扩展入口（目录扩展 index.ts 工厂：出站掩码 + 掩码压缩共享注册表）。 */
 const EXTENSION_ENTRY = join(import.meta.dir, "..", "extension", "index.ts");
 
 /** 默认检测器格式的真值样本（形状对齐内置默认检测器集）。 */
 const OPENAI_KEY = "sk-live-abcdefghijklmnopqrst";
-/** 默认 hashLength=12 下该真值的确定性伪值（与扩展注册表同一算法）。 */
-const PLACEHOLDER = makePlaceholder(OPENAI_KEY, "sk-{hash}", 12);
 /** 填充文本：让第二条 user 消息足够大，压缩 cut point 落在它身上（保留区从它起）。 */
 const PAD = "context padding for cut point placement. ".repeat(24);
+
+function seenSk(req: ProviderRequest): string {
+	const match = requestText(req).match(/sk-[A-Z2-7]{12}/);
+	if (!match) throw new Error("expected sk- placeholder in provider request");
+	return match[0];
+}
 
 /** 会话条目里指定角色的全部 message entry id（按时间顺序）。 */
 function messageEntryIds(h: HarnessSession, role: string): string[] {
@@ -47,11 +52,15 @@ describe("T6 掩码压缩：session_before_compact / session_before_tree", () =>
 			settings: { compaction: { keepRecentTokens: 50 } },
 		});
 		try {
+			let placeholder = "";
 			h.provider.setScript([
-				{ text: "first ack" },
+				(req) => {
+					placeholder = seenSk(req);
+					return { text: "first ack" };
+				},
 				{ text: "second ack" },
 				// 摘要「模型」回显伪值（它只见伪值，只能回显伪值）
-				{ text: `## Critical Context\n- 部署密钥 ${PLACEHOLDER}` },
+				() => ({ text: `## Critical Context\n- 部署密钥 ${placeholder}` }),
 				{ text: "post-compact ack" },
 			]);
 			await h.session.prompt(`deploy with ${OPENAI_KEY}`);
@@ -65,14 +74,14 @@ describe("T6 掩码压缩：session_before_compact / session_before_tree", () =>
 				expect(requestText(request)).not.toContain(OPENAI_KEY);
 			}
 			const summaryRequest = requestText(requests[2]!);
-			expect(summaryRequest).toContain(PLACEHOLDER);
+			expect(summaryRequest).toContain(placeholder);
 			expect(summaryRequest).toContain("[User]:"); // 序列化对话进摘要提示词
 
 			// pi 完全采用扩展结果：summary 还原真值、fromHook、firstKeptEntryId 正确
 			const compaction = compactionEntry(h);
 			expect(compaction).toBeDefined();
 			expect(compaction?.summary).toContain(OPENAI_KEY);
-			expect(compaction?.summary).not.toContain(PLACEHOLDER);
+			expect(compaction?.summary).not.toContain(placeholder);
 			expect(compaction?.fromHook).toBe(true);
 			expect(compaction?.firstKeptEntryId).toBe(messageEntryIds(h, "user")[1]);
 
@@ -80,7 +89,7 @@ describe("T6 掩码压缩：session_before_compact / session_before_tree", () =>
 			await h.session.prompt("continue");
 			const after = h.provider.requests()[3]!;
 			expect(requestText(after)).not.toContain(OPENAI_KEY);
-			expect(requestText(after)).toContain(PLACEHOLDER);
+			expect(requestText(after)).toContain(placeholder);
 			expect(JSON.stringify(h.session.messages)).toContain(OPENAI_KEY);
 		} finally {
 			h.dispose();
@@ -94,10 +103,14 @@ describe("T6 掩码压缩：session_before_compact / session_before_tree", () =>
 			settings: { compaction: { keepRecentTokens: 50, reserveTokens: 127990 } },
 		});
 		try {
+			let placeholder = "";
 			h.provider.setScript([
-				{ text: "first ack" },
+				(req) => {
+					placeholder = seenSk(req);
+					return { text: "first ack" };
+				},
 				{ text: "second ack" },
-				{ text: `密钥记录 ${PLACEHOLDER}` },
+				() => ({ text: `密钥记录 ${placeholder}` }),
 			]);
 			await h.session.prompt(`deploy with ${OPENAI_KEY}`);
 			await h.session.prompt(PAD);
@@ -108,7 +121,7 @@ describe("T6 掩码压缩：session_before_compact / session_before_tree", () =>
 			for (const request of requests) {
 				expect(requestText(request)).not.toContain(OPENAI_KEY);
 			}
-			expect(requestText(requests[2]!)).toContain(PLACEHOLDER);
+			expect(requestText(requests[2]!)).toContain(placeholder);
 
 			const compaction = compactionEntry(h);
 			expect(compaction).toBeDefined();
@@ -125,15 +138,19 @@ describe("T6 掩码压缩：session_before_compact / session_before_tree", () =>
 			settings: { compaction: { keepRecentTokens: 50 } },
 		});
 		try {
+			let placeholder = "";
 			h.provider.setScript([
-				{ text: "first ack" },
+				(req) => {
+					placeholder = seenSk(req);
+					return { text: "first ack" };
+				},
 				{ text: "second ack" },
 				// 第一次压缩摘要
-				{ text: `## Critical Context\n- 部署密钥 ${PLACEHOLDER}` },
+				() => ({ text: `## Critical Context\n- 部署密钥 ${placeholder}` }),
 				{ text: "continue ack" },
 				{ text: "more work ack" },
 				// 第二次压缩摘要（含 previousSummary）
-				{ text: `密钥仍是 ${PLACEHOLDER}` },
+				() => ({ text: `密钥仍是 ${placeholder}` }),
 			]);
 			await h.session.prompt(`deploy with ${OPENAI_KEY}`);
 			await h.session.prompt(PAD);
@@ -147,7 +164,7 @@ describe("T6 掩码压缩：session_before_compact / session_before_tree", () =>
 			expect(requests).toHaveLength(6);
 			const secondSummary = requestText(requests[5]!);
 			expect(secondSummary).not.toContain(OPENAI_KEY);
-			expect(secondSummary).toContain(PLACEHOLDER);
+			expect(secondSummary).toContain(placeholder);
 			expect(secondSummary).toContain("<previous-summary>");
 
 			const compactions = h.session.sessionManager
@@ -156,7 +173,7 @@ describe("T6 掩码压缩：session_before_compact / session_before_tree", () =>
 			expect(compactions).toHaveLength(2);
 			for (const entry of compactions) {
 				expect(entry.summary).toContain(OPENAI_KEY); // 两代 summary 落盘均为真值
-				expect(entry.summary).not.toContain(PLACEHOLDER);
+				expect(entry.summary).not.toContain(placeholder);
 			}
 		} finally {
 			h.dispose();
@@ -174,15 +191,19 @@ describe("T6 掩码压缩：session_before_compact / session_before_tree", () =>
 			settings: { compaction: { keepRecentTokens: 50 } },
 		});
 		try {
+			let placeholder = "";
 			h.provider.setScript([
-				{ text: "first ack" },
+				(req) => {
+					placeholder = seenSk(req);
+					return { text: "first ack" };
+				},
 				{ text: "second ack" },
 				// 首次 + 2 次重试全部失败（瞬时故障重试也救不回的场景）
-			...Array.from({ length: 1 + SUMMARY_RETRIES }, () => ({
-				error: "summarizer unavailable",
-			})),
-			{ text: "after ack" },
-		]);
+				...Array.from({ length: 1 + SUMMARY_RETRIES }, () => ({
+					error: "summarizer unavailable",
+				})),
+				{ text: "after ack" },
+			]);
 			await h.session.prompt(`deploy with ${OPENAI_KEY}`);
 			await h.session.prompt(PAD);
 			// 取消语义：pi 对 { cancel: true } 抛「Compaction cancelled」（与用户中止同路径）
@@ -196,7 +217,7 @@ describe("T6 掩码压缩：session_before_compact / session_before_tree", () =>
 				expect(requestText(request)).not.toContain(OPENAI_KEY);
 			}
 			for (const attempt of requests.slice(2)) {
-				expect(requestText(attempt)).toContain(PLACEHOLDER);
+				expect(requestText(attempt)).toContain(placeholder);
 			}
 
 			// 取消可见：状态计数与最近错误被记录（无 UI 的 harness 模式下即计数）
@@ -208,7 +229,7 @@ describe("T6 掩码压缩：session_before_compact / session_before_tree", () =>
 			await h.session.prompt("continue");
 			const after = h.provider.requests().at(-1)!;
 			expect(requestText(after)).not.toContain(OPENAI_KEY);
-			expect(requestText(after)).toContain(PLACEHOLDER);
+			expect(requestText(after)).toContain(placeholder);
 			expect(JSON.stringify(h.session.messages)).toContain(OPENAI_KEY); // 本地真值不动
 		} finally {
 			h.dispose();
@@ -226,12 +247,16 @@ describe("T6 掩码压缩：session_before_compact / session_before_tree", () =>
 			settings: { compaction: { keepRecentTokens: 50 } },
 		});
 		try {
+			let placeholder = "";
 			h.provider.setScript([
-				{ text: "first ack" },
-			{ text: "second ack" },
-			{ error: "transient blip" }, // 首次摘要失败
-			{ text: `## Critical Context\n- 部署密钥 ${PLACEHOLDER}` }, // 重试成功
-		]);
+				(req) => {
+					placeholder = seenSk(req);
+					return { text: "first ack" };
+				},
+				{ text: "second ack" },
+				{ error: "transient blip" }, // 首次摘要失败
+				() => ({ text: `## Critical Context\n- 部署密钥 ${placeholder}` }), // 重试成功
+			]);
 			await h.session.prompt(`deploy with ${OPENAI_KEY}`);
 			await h.session.prompt(PAD);
 			await h.session.compact();
@@ -251,10 +276,14 @@ describe("T6 掩码压缩：session_before_compact / session_before_tree", () =>
 	test("分支摘要（session_before_tree）：摘要模型只见伪值，分支摘要条目还原真值", async () => {
 		const h = await createHarnessSession({ extensionPaths: [EXTENSION_ENTRY] });
 		try {
+			let placeholder = "";
 			h.provider.setScript([
 				{ text: "first ack" },
-				{ text: "second ack" },
-				{ text: `分支里的密钥 ${PLACEHOLDER}` },
+				(req) => {
+					placeholder = seenSk(req);
+					return { text: "second ack" };
+				},
+				() => ({ text: `分支里的密钥 ${placeholder}` }),
 			]);
 			await h.session.prompt("plain start");
 			await h.session.prompt(`rotate to ${OPENAI_KEY}`);
@@ -268,10 +297,10 @@ describe("T6 掩码压缩：session_before_compact / session_before_tree", () =>
 			for (const request of requests) {
 				expect(requestText(request)).not.toContain(OPENAI_KEY);
 			}
-			expect(requestText(requests[2]!)).toContain(PLACEHOLDER);
+			expect(requestText(requests[2]!)).toContain(placeholder);
 			expect(result.cancelled).toBe(false);
 			expect(result.summaryEntry?.summary).toContain(OPENAI_KEY);
-			expect(result.summaryEntry?.summary).not.toContain(PLACEHOLDER);
+			expect(result.summaryEntry?.summary).not.toContain(placeholder);
 			expect(result.summaryEntry?.fromHook).toBe(true);
 		} finally {
 			h.dispose();
@@ -314,5 +343,60 @@ describe("T6 掩码压缩：session_before_compact / session_before_tree", () =>
 		} finally {
 			h.dispose();
 		}
+	});
+
+	test("溢出压缩窗口预算裁剪：超长待摘要对话自动裁剪至模型窗口内且全程掩码", async () => {
+		const pipeline = createMaskingPipeline();
+		const status: MaskedCompactionStatus = { cancellations: 0, lastCancellationError: undefined };
+		const reg = registerExtension(createMaskedCompactionExtension({ pipeline, status }));
+		const handlers = reg.events.get("session_before_compact") ?? [];
+		expect(handlers).toHaveLength(1);
+
+		let capturedPrompt = "";
+		const bigHistory = Array.from({ length: 40 }, (_, i) => ({
+			role: "user" as const,
+			content: [{ type: "text" as const, text: `msg-${i} key=${OPENAI_KEY} ${"x".repeat(1500)}` }],
+			timestamp: Date.now() + i,
+		}));
+
+		const fakeCtx = {
+			hasUI: false,
+			model: { id: "small-window-model", provider: "fake", contextWindow: 4096 },
+			modelRegistry: {
+				complete: async (_model: unknown, context: { messages: Array<{ content: unknown }> }) => {
+					capturedPrompt = JSON.stringify(context.messages);
+					const ph = capturedPrompt.match(/sk-[A-Z2-7]{12}/)?.[0] ?? "";
+					return {
+						stopReason: "stop",
+						content: [{ type: "text", text: `## Goal\nSummary with ${ph}` }],
+						usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+					};
+				},
+			},
+			ui: { notify: () => {}, setStatus: () => {} },
+		};
+
+		const out = (await handlers[0]!(
+			{
+				type: "session_before_compact",
+				preparation: {
+					messagesToSummarize: bigHistory,
+					turnPrefixMessages: [],
+					isSplitTurn: false,
+					firstKeptEntryId: "entry-keep-1",
+					tokensBefore: 16000,
+					previousSummary: undefined,
+				},
+				signal: new AbortController().signal,
+			},
+			fakeCtx as never,
+		)) as { compaction?: { summary: string } };
+
+		expect(out?.compaction).toBeDefined();
+		expect(capturedPrompt).not.toContain(OPENAI_KEY);
+		// 原始对话超过 60,000 字符；4096 token 窗口裁剪后应远小于原始长度（≤ ~12000 字符）
+		expect(capturedPrompt.length).toBeLessThan(16000);
+		expect(capturedPrompt).toContain("omitted to fit summarization context window");
+		expect(out.compaction!.summary).toContain(OPENAI_KEY);
 	});
 });

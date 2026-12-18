@@ -9,9 +9,10 @@ import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type, type ImageContent, type TextContent } from "@earendil-works/pi-ai";
-import { makePlaceholder } from "../src/engine/index.ts";
 import { createEgressMaskingExtension } from "../src/masking/extension.ts";
+import { createMaskingPipeline } from "../src/masking/pipeline.ts";
 import { createHarnessSession, requestText } from "../src/harness/fake-session.ts";
+import { recordingContext, registerExtension } from "./helpers.ts";
 
 /**
  * 正式扩展入口（目录扩展 index.ts 工厂）。T4 起入口读取 JSON 配置：
@@ -327,14 +328,17 @@ describe("T2 出站掩码：context_with_system 消息树遍历", () => {
 	test("注册表层幂等过滤：助手历史回显的伪值不再嵌套掩码", async () => {
 		// hashLength=30 时伪值本身也命中 sk- 检测器——若无幂等过滤，
 		// 回显伪值会被再掩成「伪值的伪值」，还原链断裂
-		const echoedPh = makePlaceholder(OPENAI_KEY, "sk-{hash}", 30);
+		let echoedPh = "";
 		const h = await createHarnessSession({
 			extensionFactories: [createEgressMaskingExtension({ hashLength: 30 })],
 		});
 		try {
 			h.provider.setScript([
-				// 供应商只见过伪值，脚本化回显伪值
-				{ text: `got the key ${echoedPh}` },
+				// 供应商只见过伪值，脚本化回显实际收到的伪值
+				(req) => {
+					echoedPh = requestText(req).match(/sk-[A-Z2-7]{30}/)![0];
+					return { text: `got the key ${echoedPh}` };
+				},
 				{ text: "ok" },
 			]);
 			await h.session.prompt(`use my key ${OPENAI_KEY}`);
@@ -351,12 +355,12 @@ describe("T2 出站掩码：context_with_system 消息树遍历", () => {
 	});
 
 	test("哈希碰撞 x 后缀兜底（端到端）：同轮两个碰撞 secret 各得稳定伪值", async () => {
-		// 两字面量尾部均 ≥20 字符（命中 openai 检测器）且 sha256 首
+		// 两字面量尾部均 ≥20 字符（命中 openai 检测器）且无密钥 sha256 首
 		// base32 字符均为 "G"（hashLength=1 时伪值碰撞）
 		const COLLIDE_A = "sk-collide-aaaa-0001-xy";
 		const COLLIDE_B = "sk-collide-aaaa-0005-xy";
 		const h = await createHarnessSession({
-			extensionFactories: [createEgressMaskingExtension({ hashLength: 1 })],
+			extensionFactories: [createEgressMaskingExtension({ hashLength: 1, hmacKey: null })],
 		});
 		try {
 			h.provider.setScript([{ text: "ok" }]);
@@ -373,5 +377,77 @@ describe("T2 出站掩码：context_with_system 消息树遍历", () => {
 		} finally {
 			h.dispose();
 		}
+	});
+
+	test("管线抛未预期异常时不向宿主 fail-open，紧急 fail_closed 兜底掩码出站", async () => {
+		const base = createMaskingPipeline();
+		const brokenPipeline = {
+			...base,
+			maskText: () => {
+				throw new Error("simulated pipeline bug");
+			},
+		};
+		const h = await createHarnessSession({
+			extensionFactories: [createEgressMaskingExtension({ pipeline: brokenPipeline })],
+		});
+		try {
+			h.provider.setScript([{ text: "ok" }]);
+			await h.session.prompt(`secret ${OPENAI_KEY} and password SuperSecretPass99`);
+			const out = requestText(h.provider.requests()[0]);
+			expect(out).not.toContain(OPENAI_KEY);
+			expect(out).not.toContain("SuperSecretPass99");
+		} finally {
+			h.dispose();
+		}
+	});
+
+	test("before_provider_request 末道防线：兜底拦截 forced systemPrompt 中的正则密钥与已确认密码，且不破坏图片/签名/tools", () => {
+		const pipeline = createMaskingPipeline();
+		const judgePass = "ForcedPromptPass99";
+		const passPh = pipeline.registry.issue(judgePass, "key-{hash}", "confirmed");
+		const reg = registerExtension(createEgressMaskingExtension({ pipeline }));
+		const handlers = reg.events.get("before_provider_request") ?? [];
+		expect(handlers.length).toBeGreaterThan(0);
+
+		const rec = recordingContext();
+		const payload = {
+			model: "claude-sonnet-4",
+			system: [
+				{
+					type: "text",
+					text: `forced prompt leaking ${OPENAI_KEY} and ${judgePass}`,
+				},
+			],
+			messages: [
+				{
+					role: "user",
+					content: [
+						{ type: "text", text: "clean text" },
+						{ type: "image", source: { type: "base64", data: `img-${OPENAI_KEY}-bytes` } },
+					],
+				},
+				{
+					role: "assistant",
+					content: [
+						{ type: "thinking", thinking: "ok", signature: `sig-${OPENAI_KEY}` },
+					],
+				},
+			],
+			tools: [{ name: "bash", description: `schema ${OPENAI_KEY}` }],
+		};
+
+		const result = handlers[0]!({ type: "before_provider_request", payload }, rec.ctx) as typeof payload;
+		expect(result).toBeDefined();
+		expect(result.system[0].text).not.toContain(OPENAI_KEY);
+		expect(result.system[0].text).not.toContain(judgePass);
+		expect(result.system[0].text).toContain(passPh);
+		// 豁免字段字节不变
+		expect((result.messages[0].content[1] as { source: { data: string } }).source.data).toBe(
+			`img-${OPENAI_KEY}-bytes`,
+		);
+		expect((result.messages[1].content[0] as { signature: string }).signature).toBe(
+			`sig-${OPENAI_KEY}`,
+		);
+		expect(result.tools[0].description).toBe(`schema ${OPENAI_KEY}`);
 	});
 });

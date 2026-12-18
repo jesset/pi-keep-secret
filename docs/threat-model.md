@@ -80,10 +80,10 @@ Detection layers and their failure semantics:
   the message completes. A shoulder-surfer during streaming sees
   placeholders (not real values) — the exposure here is cosmetic, not a
   leak.
-- **`before_agent_start` forced system prompts.** pi projects a
-  forced system prompt *after* the masking hook; another extension that
-  injects secrets into a forced prompt bypasses masking. pi-keep-secret
-  itself forces no prompt.
+- **`before_agent_start` forced system prompts (partial last-mile coverage).** pi projects a forced system prompt *after* `context_with_system`. `pi-keep-secret` runs a synchronous `before_provider_request` scrubbing pass that masks regex-detectable secrets and already-confirmed session secrets in the final payload, covering forced prompts and post-loaded `context_with_system` extensions. Novel low-entropy passwords that appear only in a forced prompt do not go through the async judge layer.
+- **Out-of-band model calls.** Direct `ctx.modelRegistry.*` calls from other extensions (including `codemode` model calls) or isolated subprocess sessions launched without this extension bypass `context_with_system` and `before_provider_request`.
+- **Images and encoded credentials.** `ImageContent.data` is exempted byte-for-byte to avoid corrupting binary payloads, so secrets visible in pasted screenshots are not masked. Credentials transformed into Base64, hex, or URL-encoded forms (for example `kubectl get secret -o yaml`) are not decoded before detection.
+- **Tool-layer exfiltration after transparent ingress restoration.** Because real values are restored before `tool_call` executes, an untrusted prompt injection that steers a tool to transmit or encode a secret externally is not blocked by this extension. Pair with tool-approval or outbound network controls in untrusted repositories.
 - **`judge.onMissing: "regex_only"` degradation.** The one informed gap:
   with the judge configured but its classifier model missing, the default
   is fail-closed masking; the explicit `regex_only` choice degrades to the
@@ -131,13 +131,4 @@ Detection layers and their failure semantics:
   code you install into pi; review it like any other extension. It makes
   no network calls of its own — only the session's existing model requests
   (plus judge questions when configured).
-- **Placeholders are derived from secrets.** Placeholder hashes are
-  deterministic functions of the secret (shape-preserving templates over
-  an unkeyed base32(SHA-256) segment), so the same secret always maps to
-  the same placeholder. They reveal the secret's *shape class* (that it
-  looked like an `sk-` key) but not the plaintext: for high-entropy secrets
-  the hash segment is not invertible in practice. It is not a commitment
-  scheme, though — a low-entropy secret (a short password) could in
-  principle be brute-forced from its hash by a determined adversary. The
-  primary guarantee stands regardless: the plaintext never egresses, and
-  any secret pasted into any model session should be rotated anyway.
+- **Placeholders are derived with a per-session random HMAC key.** By default, each session's `PlaceholderRegistry` generates an ephemeral 256-bit random key and derives placeholder hash segments via `base32(HMAC-SHA256(sessionKey, secret))`. Within a session, the same secret maps deterministically to the same placeholder so prompt-cache prefixes stay stable. Across sessions, placeholders are unlinkable and low-entropy secrets (short passwords or PINs) cannot be brute-forced offline from provider logs. Placeholders still reveal the secret's *shape class* (for example `sk-` or `key-`), and any secret pasted into a model session should still be rotated according to your security policy.
